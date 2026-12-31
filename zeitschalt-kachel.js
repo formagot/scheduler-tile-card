@@ -1,0 +1,794 @@
+/* Zeitschalt-Kachel für Home Assistant (MIT-Lizenz, privates Projekt ohne Support und ohne Gewähr)
+ * Kurz tippen = schalten, lange drücken = Pop-up mit Ein/Aus, Helligkeit und den Zeitschaltuhren dieses Geräts.
+ * Rollläden, Raffstores, Markisen: ▲ ■ ▼ auf der Kachel, Tippen = Pop-up mit Höhe, Lamellen und Zeitschaltuhren.
+ * Szenenknopf (script.…): Tippen startet, lange drücken = Pop-up mit Zeitschaltuhren dieser Szene.
+ * Zeitbereich (aufklappbar): zweite Schaltzeit in derselben Uhr mit eigener Aktion, z. B. 08:00 ein, 09:00 auf 30 %.
+ * Gespeichert und geschaltet wird im Scheduler (nielsfaber/scheduler-component); diese Datei ist nur die Oberfläche.
+ * Ohne diese Kachel laufen die Uhren weiter und sind in der Scheduler-Karte änderbar.
+ *
+ * type: custom:zeitschalt-kachel
+ * entity: light.…  | switch.… | input_boolean.… | script.… | cover.…  (Position 100 = offen; Markisen siehe art)
+ * name: …          optional
+ * icon: mdi:…      optional
+ * status: [ … ]    optional: Zustand aus diesen Geräten lesen (KNX-Gruppen ohne Statusadresse); geschaltet wird entity
+ *                  bei cover ab zwei Geräten gemischt „1 von 5 offen“; fehlt eines davon: „Zustand unbekannt“
+ * zustand: false   optional, nur cover: keinen Zustand anzeigen (Gruppe aus Raffstores und Markisen)
+ * position: false  optional, nur cover: keine Regler und keine Uhr „Position“ (KNX-Gruppen ohne Positionsadresse)
+ * art: sperre      optional: Texte „Melder gesperrt/aktiv“
+ * art: markise     optional: Markise, die bei Position 100 und „Öffnen“ EINGEFAHREN ist. Fährt sie dabei aus, diese Option weglassen
+ * kompakt: true    optional, Licht/Schalter: halbe Breite, nächste Schaltzeit neben dem Zustand
+ * daten: { … }     optional, nur script: Werte für das Skript; zu diesem Knopf gehören nur Uhren mit genau diesen Werten
+ * titel: …         optional: Überschrift im Pop-up (Knopf „Ambiente“, Pop-up „Küche – Ambiente“)
+ * frage: …         optional, nur script: Tippen öffnet das Pop-up mit dieser Frage, erst „Jetzt starten“ startet
+ * hinweis: …       optional: Hinweis beim Anlegen und Ändern einer Zeitschaltuhr
+ * bewegung: binary_sensor.…  optional: Bewegungsanzeige einer Melder-Sperre
+ * erfassung: false optional: Die Sperre schaltet die ganze Bewegungserkennung ab → bei Sperre „Bewegung nicht erfasst“ anzeigen
+ */
+const VERSION = "1.5.0";
+const TAGE = [["mon", "Mo"], ["tue", "Di"], ["wed", "Mi"], ["thu", "Do"], ["fri", "Fr"], ["sat", "Sa"], ["sun", "So"]];
+const ALLE = TAGE.map((t) => t[0]), WERKTAGE = ALLE.slice(0, 5), WOCHENENDE = ALLE.slice(5);
+const BEREICHE = ["light", "switch", "input_boolean", "cover", "script"];
+const HALTEN_MS = 500, DOPPELTIPP_MS = 350;
+let ruheBis = 0;                                                   // für alle Kacheln: nach dem Schließen trifft der zweite Tipp eines Doppeltipps die Seite dahinter
+const TEXTE = {
+  normal: { an: "An", aus: "Aus", knopfAn: "Ein", knopfAus: "Aus", tuAn: "Einschalten", tuAus: "Ausschalten" },
+  sperre: { an: "Melder gesperrt", aus: "Melder aktiv", knopfAn: "Melder gesperrt", knopfAus: "Melder aktiv", tuAn: "Melder sperren", tuAus: "Melder aktivieren" },
+  cover: { an: "Offen", aus: "Geschlossen", knopfAn: "Auf", knopfAus: "Zu", tuAn: "Öffnen", tuAus: "Schließen", faehrtAn: "Fährt auf …", faehrtAus: "Fährt zu …" },
+  markise: { an: "Eingefahren", aus: "Ausgefahren", knopfAn: "Einfahren", knopfAus: "Ausfahren", tuAn: "Einfahren", tuAus: "Ausfahren", faehrtAn: "Fährt ein …", faehrtAus: "Fährt aus …" },
+};
+const zuProzent = (b) => Math.max(1, Math.round(b / 2.55));
+const zuHelligkeit = (p) => Math.max(1, Math.round(p * 2.55));       // wie die Scheduler-Karte (0–255)
+const gleicheDaten = (a, b) => { const t = (d) => JSON.stringify(Object.entries(d || {}).sort((x, y) => (x[0] < y[0] ? -1 : 1))); return t(a) === t(b); };
+const gleich = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
+
+function tageListe(w) {
+  if (!w || !w.length || w.includes("daily")) return [...ALLE];
+  return ALLE.filter((t) => w.includes(t) || (w.includes("workday") && WERKTAGE.includes(t)) || (w.includes("weekend") && WOCHENENDE.includes(t)));
+}
+// Raffstore: Lamellen als zweite Schaltzeit. Kommt der Befehl während der Fahrt, bricht mancher Aktor sie ab
+const LAMELLEN_NACH_MIN = 2;
+const plusMinuten = (z, n) => { const m = Number(z.slice(0, 2)) * 60 + Number(z.slice(3, 5)) + n; return m < 1440 ? `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}:00` : null; };
+const minuten = (z) => Number(z.slice(0, 2)) * 60 + Number(z.slice(3, 5));
+const ABSTAND_MIN = 2;                                             // der Scheduler wartet nach jeder Schaltzeit 1 Minute und übersieht, was in dieser Zeit liegt
+const klein1 = (t) => (t.startsWith("Melder") ? t : t[0].toLowerCase() + t.slice(1));
+const naechsteStunde = () => String((new Date().getHours() + 1) % 24).padStart(2, "0") + ":00";
+const inhalt = (s) => JSON.stringify([s.weekdays, s.timeslots, s.start_date, s.end_date, s.repeat_type, s.name]);
+function tageText(w) {
+  const l = tageListe(w);
+  if (l.length === 7) return "Täglich";
+  if (gleich(l, WERKTAGE)) return "Mo–Fr";
+  if (gleich(l, WOCHENENDE)) return "Sa, So";
+  return TAGE.filter((t) => l.includes(t[0])).map((t) => t[1]).join(" ");
+}
+
+/* ---------- Zeitpläne: einmal laden für alle Kacheln einer Verbindung ---------- */
+class Speicher {
+  constructor(conn) {
+    this.conn = conn; this.liste = null; this.fehler = null; this.hoerer = new Set(); this.nr = 0;
+    this.verbinden();
+    conn.addEventListener("ready", () => this.verbinden());
+    setInterval(() => this.hoerer.forEach((f) => f()), 60000);     // „morgen 06:30“ wird um Mitternacht zu „06:30“
+  }
+  static fuer(hass) {
+    if (!Speicher.aktuell || Speicher.aktuell.conn !== hass.connection) Speicher.aktuell = new Speicher(hass.connection);
+    return Speicher.aktuell;
+  }
+  // Nach einem HA-Neustart ist der Scheduler erst später da als die Oberfläche → alle 10 s neu versuchen, bis beides klappt
+  async verbinden() {
+    const lauf = this.lauf = (this.lauf || 0) + 1;
+    clearTimeout(this.erneut);
+    if (this.ab) { const ab = this.ab; this.ab = null; try { await ab(); } catch (e) { /* alte Verbindung ist weg */ } }
+    if (lauf !== this.lauf) return;
+    try {
+      const ab = await this.conn.subscribeMessage(() => this.spaeter(), { type: "scheduler_updated" }, { resubscribe: false });
+      if (lauf !== this.lauf) { Promise.resolve(ab()).catch(() => {}); return; }
+      this.ab = ab;
+    } catch (e) { /* unten neuer Versuch */ }
+    await this.laden();
+    if (lauf === this.lauf && (!this.ab || this.fehler)) this.erneut = setTimeout(() => this.verbinden(), 10000);
+  }
+  spaeter() { clearTimeout(this.timer); this.timer = setTimeout(() => this.laden(), 150); }
+  async laden() {
+    const nr = ++this.nr;
+    let liste = null, fehler = null;
+    try { liste = await this.conn.sendMessagePromise({ type: "scheduler" }); } catch (e) { fehler = fehlerText(e); }
+    if (nr !== this.nr) return;                                    // eine neuere Abfrage läuft schon
+    if (liste) this.liste = liste.filter((s) => s.timeslots && s.timeslots.length);   // deaktivierte Scheduler-Entitäten kommen ohne Schaltzeiten
+    this.fehler = fehler;
+    this.hoerer.forEach((f) => f());
+  }
+}
+function fehlerText(e) { return (e && (e.message || (e.body && e.body.message) || e.error || e.code)) || String(e); }
+
+const STIL = `
+:host{display:block;height:100%;--zk-akzent:var(--primary-color,#2f7de1);--zk-an:var(--state-light-active-color,#ffc338);
+ --zk-flaeche:var(--secondary-background-color,#eceef1);--zk-grau:var(--secondary-text-color,#626a73);--zk-rand:var(--divider-color,#dde0e5)}
+*{box-sizing:border-box}
+button{font:inherit;color:inherit;border:0;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+button:focus-visible,input:focus-visible,.kachel:focus-visible{outline:3px solid var(--zk-akzent);outline-offset:2px}
+.kachel{height:100%;min-height:56px;display:flex;align-items:center;gap:10px;padding:8px 12px;cursor:pointer;user-select:none;-webkit-user-select:none;
+ -webkit-touch-callout:none;touch-action:manipulation;background:var(--ha-card-background,var(--card-background-color,#fff));color:var(--primary-text-color,#1c1f23);
+ border:var(--ha-card-border-width,1px) solid var(--ha-card-border-color,var(--zk-rand));border-radius:var(--ha-card-border-radius,12px);transition:transform .15s}
+.kachel.druck{transform:scale(.97)}
+.symbol{flex:none;width:40px;height:40px;border-radius:50%;display:grid;place-items:center;background:var(--zk-flaeche);color:var(--zk-grau)}
+.an .symbol{background:color-mix(in srgb,var(--zk-an) 28%,transparent);color:var(--zk-an)}
+.text{min-width:0;flex:1}.name{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.klein{color:var(--zk-grau);font-size:13px;line-height:1.35}.uhr{flex:none;text-align:right}
+.kachel.breit{display:grid;grid-template-columns:40px minmax(0,1fr) auto;gap:0 10px;align-content:center;align-items:center}   /* Bewegung braucht die ganze Zeile */
+.breit .text{display:contents}.breit .symbol{grid-row:1/3}.breit .uhr{grid-area:1/3}.breit .zustand{grid-area:2/2/3/4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cover{--zk-voll:var(--state-cover-active-color,#7a5bd0);--zk-an:color-mix(in srgb,var(--zk-voll) 50%,#fff)}
+.kachel.cover.an .symbol{background:color-mix(in srgb,var(--zk-voll) 22%,transparent);color:var(--zk-voll)}
+.cover .zustand{display:flex;gap:6px;white-space:nowrap}.cover .stand{min-width:0;overflow:hidden;text-overflow:ellipsis}.cover .zeit{flex:none}
+.kachel.cover{padding-right:8px;gap:8px}.fahren{flex:none;display:flex;gap:4px}.fahren button{width:40px;height:40px;padding:0;border-radius:10px;background:var(--zk-flaeche);font-size:15px;line-height:1}
+.fahren button:disabled{opacity:.5}dialog.cover .kopfreihe .knopf{padding:8px 2px;font-size:15px;white-space:nowrap}
+.kompakt{padding:2px 8px;gap:8px}.kompakt .name{white-space:normal;font-size:14px;line-height:1.15;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow-wrap:anywhere}
+.kompakt .symbol{width:36px;height:36px}.kompakt .zustand{display:flex;gap:6px;white-space:nowrap}
+.kompakt .stand{min-width:0;overflow:hidden;text-overflow:ellipsis}.kompakt .zeit{flex:none}
+.kachel.szene{display:grid;grid-template-columns:auto minmax(0,auto);gap:2px 6px;justify-content:center;align-content:center;text-align:center;padding:4px 6px}   /* oben Symbol und Uhr, unten Name */
+.szene .text{display:contents}.szene .uhr{display:none}.szene .name{grid-area:2/1/3/3;line-height:1.25}.szene .zustand{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.szene .symbol{width:auto;height:22px;justify-self:center;border-radius:0;background:none;color:var(--state-icon-color,var(--zk-akzent));--mdc-icon-size:22px}.szene.ohne .symbol{grid-column:1/3}
+.szene.weg .symbol{display:none}.szene.weg .zustand{grid-column:1/3}.cover.ohnestand .name{white-space:normal;line-height:1.2}
+.szene.ohne .zustand{display:none}.szene.weg{opacity:.5}.frage{margin:0 0 12px;font-weight:500}.knopf.start{width:100%;background:var(--zk-an);color:#1c1f23}
+.punkt{display:inline-block;width:10px;height:10px;border-radius:50%;border:2px solid var(--zk-grau);margin-right:5px}
+.bewegt .punkt{background:var(--success-color,#1d7f43);border-color:var(--success-color,#1d7f43)}
+.bewegt .wort{font-weight:600;color:color-mix(in srgb,var(--success-color,#1d7f43) 65%,var(--primary-text-color,#1c1f23))}
+.bewegung{margin-top:12px;min-height:50px;padding:12px 14px;border-radius:12px;background:var(--zk-flaeche);display:flex;align-items:center;gap:5px}
+.bewegung .punkt{flex:none}.bewegung .klein{margin-left:auto;flex:none}
+dialog{border:0;padding:0;margin:auto;width:min(480px,100vw);max-width:100vw;max-height:min(860px,92dvh);border-radius:24px;overflow:hidden;font-size:16px;
+ background:var(--ha-card-background,var(--card-background-color,#fff));color:var(--primary-text-color,#1c1f23);box-shadow:0 12px 50px #0008}
+dialog:focus,dialog:focus-visible{outline:none}
+dialog::backdrop{background:#0009}
+.innen{max-height:min(860px,92dvh);overflow:hidden auto;overscroll-behavior:contain;touch-action:pan-y;padding:0 20px calc(22px + env(safe-area-inset-bottom,0px))}
+@media(max-width:600px){dialog{margin:auto 0 0;border-radius:24px 24px 0 0;height:92dvh;max-height:92dvh}.innen{height:100%;max-height:none}}
+.kopf{position:sticky;top:0;z-index:1;display:flex;align-items:center;gap:8px;padding:16px 0 12px;background:inherit;
+ background:var(--ha-card-background,var(--card-background-color,#fff))}
+.kopf h2{flex:1;margin:0;font-size:20px;font-weight:600;overflow-wrap:anywhere}
+.zu{flex:none;width:44px;height:44px;border-radius:50%;background:var(--zk-flaeche);font-size:20px}
+.reihe{display:flex;gap:10px}.knopf{flex:1;min-height:50px;padding:8px;border-radius:12px;background:var(--zk-flaeche);font-weight:600}
+.knopf.gewaehlt{background:var(--zk-an);color:#1c1f23}.haupt{width:100%;background:var(--zk-akzent);color:var(--text-primary-color,#fff)}
+.weg{color:var(--error-color,#c0262d)}.knopf.sicher{background:var(--error-color,#c0262d);color:#fff}.knopf:disabled{opacity:.5}
+.regler{position:relative;cursor:pointer;touch-action:pan-y;user-select:none;-webkit-user-select:none;margin-top:12px;height:50px;border-radius:12px;overflow:hidden;background:linear-gradient(90deg,var(--zk-an) var(--w,0%),var(--zk-flaeche) var(--w,0%))}
+.regler span{position:absolute;inset:0;display:flex;align-items:center;padding:0 14px;font-weight:600;pointer-events:none}
+.regler span.dunkel{color:#1c1f23;clip-path:inset(0 calc(100% - var(--w,0%)) 0 0)}
+.regler input{width:100%;height:100%;margin:0;opacity:0;pointer-events:none}.regler:focus-within{outline:3px solid var(--zk-akzent)}
+h3{margin:24px 0 10px;font-size:17px;font-weight:600}
+.zeile{display:flex;align-items:center;border:1px solid var(--zk-rand);border-radius:14px;margin-bottom:10px}
+.zeile .auf{flex:1;min-width:0;display:flex;align-items:center;gap:14px;text-align:left;padding:12px 4px 12px 14px;background:none}
+.zeile strong{font-size:22px;line-height:1.2;min-width:66px}.zeile strong span{display:block}
+.bereich{margin-top:14px;border:1px solid var(--zk-rand);border-radius:12px;padding:0 14px}.bereich.offen{border-color:var(--zk-akzent);box-shadow:inset 0 0 0 1px var(--zk-akzent);padding-bottom:14px}
+.klappe{width:100%;min-height:50px;padding:0;display:flex;align-items:center;justify-content:space-between;background:none;font-weight:600}.klappe+div>.feld:first-child{margin-top:0}.satz{margin-top:12px}.pause .auf{opacity:.5}
+.schalter{flex:none;width:72px;height:54px;background:none;display:grid;place-items:center}
+.schalter i{width:46px;height:26px;border-radius:13px;background:var(--zk-grau);position:relative;transition:background .15s}
+.schalter i:after{content:"";position:absolute;width:20px;height:20px;border-radius:50%;background:#fff;top:3px;left:3px;transition:left .15s}
+.schalter[aria-checked=true] i{background:var(--zk-akzent)}.schalter[aria-checked=true] i:after{left:23px}
+.feld{margin:18px 0 7px;font-size:14px;color:var(--zk-grau)}
+input[type=time]{width:100%;height:62px;border:0;border-radius:12px;background:var(--zk-flaeche);color:inherit;font:inherit;font-size:30px;text-align:center;padding:0 14px;
+ display:block;min-width:0;max-width:100%;margin:0;-webkit-appearance:none;appearance:none}
+input[type=time]::-webkit-date-and-time-value{text-align:center;margin:0}
+@supports (-webkit-touch-callout:none){input[type=time]{display:flex;align-items:center}input[type=time]::-webkit-date-and-time-value{flex:1}}
+.tage{display:flex;gap:5px;margin-bottom:10px}.tag{flex:1;min-width:0;height:44px;border-radius:22px;padding:0;background:var(--zk-flaeche)}
+.tag[aria-pressed=true]{background:var(--zk-akzent);color:var(--text-primary-color,#fff)}
+.kurz .knopf{min-height:44px;font-weight:500;font-size:14px}
+.meldung{margin:12px 0;padding:11px 14px;border-radius:12px;background:color-mix(in srgb,var(--error-color,#c0262d) 15%,transparent)}
+.leer{padding:14px;border:1px dashed var(--zk-rand);border-radius:14px;margin-bottom:10px}[hidden]{display:none!important}`;
+
+function el(tag, eig = {}, ...kinder) {                             // Texte immer als Text, nie als HTML
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(eig)) {
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k in e && k !== "list") e[k] = v;
+    else e.setAttribute(k, v);
+  }
+  e.append(...kinder.filter((x) => x !== null && x !== undefined));
+  return e;
+}
+
+class ZeitschaltKachel extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._neu = () => this._aktualisieren();
+    this._sperreKlickBis = 0;
+  }
+  setConfig(config) {
+    if (!config || !config.entity) throw new Error("Zeitschalt-Kachel: „entity“ fehlt");
+    if (!BEREICHE.includes(config.entity.split(".")[0])) throw new Error(`Zeitschalt-Kachel: nur ${BEREICHE.join(", ")}`);
+    this._config = config;
+    this._status = [].concat(config.status || []);
+    const cover = config.entity.startsWith("cover."), szene = config.entity.startsWith("script.");
+    if (this._gebaut && (cover !== this._cover || szene !== this._szene)) {                   // im Karteneditor kann die Geräteart wechseln → neu aufbauen
+      if (this._dialog.open) this._dialog.close();
+      this.shadowRoot.replaceChildren(); this._gebaut = false;
+    }
+    this._cover = cover; this._szene = szene;
+    this._bewegungId = (!cover && !szene && config.bewegung) || null;
+    if (!this._gebaut && this._hass) this._bauen();
+    if (this._gebaut) this._aktualisieren();
+  }
+  static getStubConfig(hass) { return { entity: Object.keys(hass.states).find((e) => e.startsWith("light.")) || "light.beispiel" }; }
+  static getConfigForm() {
+    return { schema: [
+      { name: "entity", required: true, selector: { entity: { domain: BEREICHE } } },
+      { name: "name", selector: { text: {} } }, { name: "icon", selector: { icon: {} } },
+      { name: "status", selector: { entity: { domain: BEREICHE, multiple: true } } },
+      { name: "bewegung", selector: { entity: { domain: "binary_sensor" } } },
+    ] };
+  }
+  getCardSize() { return 1; }
+  getGridOptions() { if (this._szene) return { columns: 4, rows: 1, min_columns: 3, min_rows: 1 }; return { columns: this._bewegungId || this._cover ? 12 : 6, rows: 1, min_columns: 6, min_rows: 1 }; }
+
+  set hass(hass) {
+    const alt = this._hass;
+    this._hass = hass;
+    if (!this._gebaut) this._bauen();
+    this._anmelden();
+    const ids = [this._config.entity, ...this._status, ...(this._bewegungId ? [this._bewegungId] : [])];
+    if (!alt || ids.some((i) => alt.states[i] !== hass.states[i]) || alt.connected !== hass.connected) this._aktualisieren();
+  }
+  connectedCallback() { if (this._hass) { this._anmelden(); this._aktualisieren(); } }
+  disconnectedCallback() {
+    clearTimeout(this._halten);
+    if (this._speicher) { this._speicher.hoerer.delete(this._neu); this._speicher = null; }
+    if (this._dialog && this._dialog.open) this._dialog.close();
+  }
+  _anmelden() {
+    if (!this.isConnected) return;
+    const s = Speicher.fuer(this._hass);
+    if (s === this._speicher) return;
+    if (this._speicher) this._speicher.hoerer.delete(this._neu);
+    this._speicher = s; s.hoerer.add(this._neu);
+  }
+
+  /* ---------- Zustand ---------- */
+  get _st() { return this._hass.states[this._config.entity]; }
+  get _markise() { return this._cover && this._config.art === "markise"; }
+  get _texte() {
+    if (this._cover) return this._markise ? TEXTE.markise : TEXTE.cover;
+    return TEXTE[this._config.art] || TEXTE.normal;
+  }
+  _kann(bit) { return this._cover && !!this._st && !!(this._st.attributes.supported_features & bit); }
+  get _hatHoehe() { return this._config.position !== false && this._kann(4); }
+  get _hatLamellen() { return this._kann(128); }
+  _hoeheText(p) { return this._markise ? `${100 - p} % ausgefahren` : p ? `${p} % offen` : "Geschlossen"; }
+  _zustandCover() {                                                // an = Symbol farbig: Rollladen nicht zu, Markise nicht eingefahren
+    const da = !!this._st && this._st.state !== "unavailable";
+    const quelle = (this._status.length ? this._status : [this._config.entity]).map((i) => this._hass.states[i]).filter((s) => s && s.state !== "unavailable" && s.state !== "unknown");
+    const bekannt = da && quelle.length > 0 && quelle.length >= this._status.length && this._config.zustand !== false, gibt = (x) => bekannt && quelle.some((s) => s.state === x);
+    const mittel = (feld) => { const l = quelle.map((s) => s.attributes[feld]); return bekannt && l.every((x) => typeof x === "number") ? Math.round(l.reduce((x, y) => x + y, 0) / l.length) : null; };
+    const hoehe = mittel("current_position"), lamellen = this._hatLamellen ? mittel("current_tilt_position") : null;
+    const lage = (s) => { const p = s.attributes.current_position; return typeof p !== "number" ? ({ open: 1, closed: -1 }[s.state] || 0) : p >= 99 ? 1 : p <= 2 ? -1 : 0; };   // 1 = ganz oben, -1 = ganz unten (nach dem Wenden meldet der Aktor 1 %)
+    const oben = bekannt && quelle.every((s) => lage(s) > 0), unten = bekannt && quelle.every((s) => lage(s) < 0);
+    const gruppe = this._status.length > 1 ? `${quelle.filter((s) => (this._markise ? lage(s) < 1 : lage(s) > -1)).length} von ${quelle.length} ${this._markise ? "ausgefahren" : "offen"}` : "";
+    return { da, bekannt, gruppe, hoehe, lamellen, oben, unten, faehrt: gibt("opening") ? "an" : gibt("closing") ? "aus" : null,
+             an: bekannt && (this._markise ? !oben : !(unten && !lamellen)) };
+  }
+  _zustandTextCover(z, kurz) {
+    const t = this._texte;
+    if (z.faehrt) return z.faehrt === "an" ? t.faehrtAn : t.faehrtAus;
+    if (z.oben) return t.an;
+    const lam = z.lamellen !== null && !kurz ? ` · Lamellen ${z.lamellen} %` : "";
+    if (z.unten) return z.lamellen ? t.aus + lam.replace("Lamellen", "Lam.") : t.aus;   // sonst am iPhone neben den Knöpfen abgeschnitten
+    if (z.gruppe) return z.gruppe;
+    return z.hoehe === null ? t.an : this._hoeheText(z.hoehe) + lam;
+  }
+  _zustand() {
+    if (this._cover) return this._zustandCover();
+    if (this._szene) return { da: !!this._st && this._st.state !== "unavailable", bekannt: true, an: false, prozent: null };
+    const quelle = (this._status.length ? this._status : [this._config.entity]).map((i) => this._hass.states[i]).filter(Boolean);
+    const bekannt = quelle.filter((s) => s.state === "on" || s.state === "off");
+    const an = bekannt.filter((s) => s.state === "on");
+    const hell = an.map((s) => s.attributes.brightness).filter((b) => typeof b === "number");
+    return { da: !!this._st && this._st.state !== "unavailable", bekannt: bekannt.length > 0, an: an.length > 0,
+             prozent: hell.length ? zuProzent(hell.reduce((a, b) => a + b, 0) / hell.length) : null };
+  }
+  get _dimmbar() {
+    const m = this._st && this._st.attributes.supported_color_modes;
+    return this._config.entity.startsWith("light.") && !!m && m.some((x) => x !== "onoff" && x !== "unknown");
+  }
+  get _kompakt() { return !!this._config.kompakt && !this._cover && !this._szene && !this._bewegungId; }
+  get _farbig() { const m = this._st && this._st.attributes.supported_color_modes; return this._config.entity.startsWith("light.") && !!m && m.some((x) => !["onoff", "brightness", "unknown"].includes(x)); }
+  get _titel() { return this._config.titel || this._name; }
+  get _name() { return this._config.name || (this._st && this._st.attributes.friendly_name) || this._config.entity; }
+  _zustandText(z, kurz = false) {
+    if (!z.da) return "Nicht verfügbar";
+    if (!z.bekannt) return this._cover && this._config.zustand === false ? "" : "Zustand unbekannt";
+    if (this._cover) return this._zustandTextCover(z, kurz);
+    if (this._szene) return "Szene";
+    if (kurz && z.an && this._dimmbar && z.prozent) return `${z.prozent} %`;
+    return z.an ? this._texte.an + (this._dimmbar && z.prozent ? ` · ${z.prozent} %` : "") : this._texte.aus;
+  }
+
+  _bewegung(z) {                                                   // null = dieses Gerät hat keine Bewegungsanzeige
+    const s = this._bewegungId && this._hass.states[this._bewegungId];
+    if (!s) return null;
+    if (z.an && this._config.erfassung === false) return { an: false, kurz: "Bewegung nicht erfasst", lang: "Bewegung wird nicht erfasst", seit: "" };
+    if (s.state !== "on" && s.state !== "off") return { an: false, kurz: "Bewegung unbekannt", lang: "Bewegung unbekannt", seit: "" };
+    const an = s.state === "on", d = new Date(s.last_changed), heute = d.toDateString() === new Date().toDateString();
+    const seit = isNaN(d) ? "" : "seit " + d.toLocaleString("de-DE", { ...(heute ? {} : { day: "2-digit", month: "2-digit" }), hour: "2-digit", minute: "2-digit" });
+    return { an, kurz: an ? "Bewegung" : "Keine Bewegung", lang: an ? "Bewegung erkannt" : "Keine Bewegung", seit };
+  }
+
+  /* ---------- Zeitpläne dieses Geräts ---------- */
+  _uhren() {
+    const id = this._config.entity, daten = this._config.daten;
+    const meine = this._szene ? (a) => (a.service === id && gleicheDaten(a.service_data, daten)) || (!daten && [].concat(a.entity_id || []).includes(id))
+      : (a) => [].concat(a.entity_id || []).includes(id);
+    const start = (s) => s.timeslots[0].start || "";
+    return ((this._speicher && this._speicher.liste) || [])
+      .filter((s) => s.timeslots.some((t) => t.actions.some(meine)))
+      .sort((a, b) => start(a).localeCompare(start(b)));
+  }
+  _phasen(s) {                                                    // [{ i, start, a, b }] für Beginn und Ende (b = Lamellen); null = enthält mehr, als das Formular verlustfrei ändern kann
+    if (s.start_date || s.end_date || s.repeat_type !== "repeat") return null;
+    if ((s.weekdays || []).some((w) => w === "workday" || w === "weekend")) return null;
+    if (s.timeslots.some((t) => !/^\d\d:\d\d:\d\d$/.test(t.start) || t.stop || (t.conditions || []).length || t.actions.length !== 1)) return null;
+    const l = [];
+    for (let i = 0; i < s.timeslots.length; i++) {
+      const { start, actions: [a] } = s.timeslots[i];
+      if (!this._bekannteAktion(a)) return null;
+      const p = { i, start, a, b: null };
+      if (a.service === "cover.set_cover_position" && this._hatLamellen) {   // Raffstore: Lamellen nach der Fahrt
+        const t = s.timeslots[++i], b = t && t.actions[0], bd = (b && b.service_data) || {};
+        if (!b || t.start !== plusMinuten(start, LAMELLEN_NACH_MIN) || b.entity_id !== this._config.entity || b.service !== "cover.set_cover_tilt_position"
+          || Object.keys(bd).length !== 1 || typeof bd.tilt_position !== "number") return null;
+        p.b = b;
+      }
+      l.push(p);
+    }
+    if (!l.length || l.length > (this._szene ? 1 : 2)) return null;
+    return l[1] && l[1].start <= l[0].start && tageListe(s.weekdays).length < 7 ? null : l;   // über Mitternacht nur täglich
+  }
+  _bekannteAktion(a) {
+    const id = this._config.entity, daten = a.service_data || {}, k = Object.keys(daten);
+    if (this._szene) return !a.entity_id && a.service === id && gleicheDaten(daten, this._config.daten);
+    const [art, dienst] = a.service.split(".");
+    if (a.entity_id !== id || art !== id.split(".")[0]) return false;
+    if (this._cover) return dienst === "open_cover" || dienst === "close_cover" ? k.length === 0
+      : dienst === "set_cover_position" && k.length === 1 && typeof daten.position === "number" && this._hatHoehe;
+    if (dienst === "turn_off") return k.length === 0;
+    return dienst === "turn_on" && (k.length === 0 || (k.length === 1 && this._dimmbar && typeof daten.brightness === "number" && daten.brightness > 0));
+  }
+  _aktionTexte(s) {                                                // eine Zeile je Schaltzeit
+    const l = this._phasen(s);
+    return l ? l.map((p, i) => (i ? "danach " + klein1(this._phaseText(p)) : this._phaseText(p))) : [s.name || "Erweiterter Zeitplan"];
+  }
+  _phaseText({ a, b }) {
+    if (this._szene) return "Szene starten";
+    if (this._cover) {
+      if (a.service.endsWith("set_cover_position")) return this._hoeheText(a.service_data.position) + (b ? `, Lamellen ${b.service_data.tilt_position} %` : "");
+      return a.service.endsWith("open_cover") ? this._texte.tuAn : this._texte.tuAus;
+    }
+    if (a.service.endsWith("turn_off")) return this._texte.tuAus;
+    return a.service_data && a.service_data.brightness ? `Auf ${zuProzent(a.service_data.brightness)} %` : this._texte.tuAn;
+  }
+  _naechste(uhren, kurz = false) {
+    const l = uhren.filter((s) => s.enabled).flatMap((s) => (this._phasen(s) || [{ i: (s.next_entries || [])[0] }]).map((p) => (s.timestamps || [])[p.i]))   // ohne die Lamellen-Zeit
+      .map((t) => new Date(t)).filter((d) => d > new Date()).sort((a, b) => a - b);
+    if (!l.length) return "";
+    const d = l[0], morgen = new Date(); morgen.setDate(morgen.getDate() + 1);
+    const zeit = d.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+    if (d.toDateString() === new Date().toDateString()) return zeit;
+    return (!kurz && d.toDateString() === morgen.toDateString() ? "morgen " : d.toLocaleDateString("de-DE", { weekday: "short" }) + " ") + zeit;
+  }
+
+  /* ---------- Aufbau ---------- */
+  _bauen() {
+    this._gebaut = true;
+    const k = this._kachel = el("div", { className: "kachel", tabIndex: 0, role: "button" });
+    this._symbol = el("ha-icon");
+    this._nameEl = el("div", { className: "name" });
+    this._zustandEl = el("div", { className: "klein zustand" });
+    this._uhrEl = el("div", { className: "klein uhr" });
+    k.append(el("div", { className: "symbol" }, this._symbol), el("div", { className: "text" }, this._nameEl, this._zustandEl), this._uhrEl);
+    if (this._cover) {
+      this._fahrKnoepfe = this._fahren((zeichen) => ({ textContent: zeichen }));
+      const reihe = el("div", { className: "fahren" }, ...this._fahrKnoepfe);
+      ["pointerdown", "click", "keydown"].forEach((t) => reihe.addEventListener(t, (e) => e.stopPropagation()));   // gehört nicht zu den Gesten der Kachel
+      k.append(reihe);
+    }
+    this._gesten(k);
+    this._innen = el("div", { className: "innen" });
+    this._dialog = el("dialog", {}, this._innen);
+    if (this._cover) { k.classList.add("cover"); this._dialog.classList.add("cover"); }
+    if (this._szene) k.classList.add("szene");
+    // Nach langem Drücken liegt der Finger noch auf dem Schirm: sein Loslassen darf im Pop-up nichts auslösen
+    this._dialog.addEventListener("click", (e) => {
+      if (Date.now() < this._sperreKlickBis) { e.stopPropagation(); e.preventDefault(); }
+      else if (e.target === this._dialog && this._druckAussen) this._schliessen();
+    }, true);
+    this._dialog.addEventListener("pointerdown", (e) => { this._druckAussen = e.target === this._dialog; }, true);   // innen drücken, außen loslassen schließt nicht
+    // Das Ereignis kommt manchmal erst, wenn das Fenster schon wieder offen ist: dann nicht leeren
+    this._dialog.addEventListener("close", () => { if (this._dialog.open) return; this._form = null; this._kopfTeile = null; this._innen.replaceChildren(); if (this._mitFinger) this._kachel.blur(); });
+    // Seite dahinter festhalten: Passt der Inhalt ganz ins Fenster oder liegt der Finger daneben, würde sonst das Dashboard scrollen
+    const festhalten = (e) => {
+      if (e.cancelable && !e.ctrlKey && (e.target === this._dialog || this._innen.scrollHeight <= this._innen.clientHeight)) e.preventDefault();
+    };
+    ["touchmove", "wheel"].forEach((t) => this._dialog.addEventListener(t, festhalten, { passive: false }));
+    this._dialog.addEventListener("cancel", (e) => { if (this._form) { e.preventDefault(); this._listeZeigen(); } });
+    this.shadowRoot.append(el("style", { textContent: STIL }), k, this._dialog);
+  }
+  _gesten(k) {
+    let x = 0, y = 0, lang = false, unten = false;
+    const ende = () => { clearTimeout(this._halten); unten = false; k.classList.remove("druck"); };
+    k.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || !e.isPrimary || Date.now() < ruheBis) return;
+      x = e.clientX; y = e.clientY; lang = false; unten = true; k.classList.add("druck");
+      clearTimeout(this._halten);
+      this._halten = setTimeout(() => {
+        if (!unten) return;
+        lang = true; ende();
+        this._sperreKlickBis = Infinity;
+        const los = () => { this._sperreKlickBis = Date.now() + DOPPELTIPP_MS; ["pointerup", "pointercancel", "touchend", "touchcancel"].forEach((t) => window.removeEventListener(t, los, true)); };
+        ["pointerup", "pointercancel", "touchend", "touchcancel"].forEach((t) => window.addEventListener(t, los, true));
+        this._oeffnen(true);
+      }, HALTEN_MS);
+    });
+    k.addEventListener("pointermove", (e) => { if (unten && Math.hypot(e.clientX - x, e.clientY - y) > 10) { ende(); lang = true; } });
+    ["pointerup", "pointercancel", "pointerleave"].forEach((t) => k.addEventListener(t, ende));
+    k.addEventListener("click", (e) => { e.stopPropagation(); if (Date.now() < ruheBis) return; if (lang) { lang = false; return; } this._umschalten(true); });
+    k.addEventListener("contextmenu", (e) => e.preventDefault());
+    k.addEventListener("keydown", (e) => {
+      if (e.repeat) return;
+      if (e.key === "Enter" && e.shiftKey) { e.preventDefault(); this._oeffnen(); }
+      else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); this._umschalten(); }
+    });
+  }
+
+  _aktualisieren() {
+    if (!this._gebaut || !this._hass) return;
+    const z = this._zustand(), b = this._bewegung(z), uhren = this._uhren(), aktiv = uhren.filter((s) => s.enabled).length;
+    this._kachel.classList.toggle("an", z.an);
+    this._dialog.style.colorScheme = this._hass.themes && this._hass.themes.darkMode ? "dark" : "light";   // Uhrsymbol im Zeitfeld
+    this._kachel.setAttribute("aria-label", `${[this._name, this._zustandText(z)].filter(Boolean).join(", ")}${b ? ", " + b.lang : ""}. ${this._cover || (this._szene && this._config.frage) ? "Tippen: Bedienung und Zeitschaltuhren" : "Lange drücken oder Umschalt+Eingabe: Zeitschaltuhren"}`);
+    const icon = this._config.icon || (this._st && this._st.attributes.icon)
+      || (this._cover ? (this._markise ? "mdi:awning-outline" : this._hatLamellen ? "mdi:blinds-horizontal" : "mdi:window-shutter")
+        : this._texte === TEXTE.sperre ? "mdi:motion-sensor-off" : this._config.entity.startsWith("light.") ? "mdi:lightbulb" : /steckdose/.test(this._config.entity) ? "mdi:power-socket-de" : "mdi:toggle-switch");
+    if (this._symbol.icon !== icon) { this._symbol.icon = icon; this._symbol.setAttribute("icon", icon); }
+    this._nameEl.textContent = this._name;
+    this._zustandEl.classList.toggle("bewegt", !!b && b.an);
+    this._zustandEl.replaceChildren(this._zustandText(z) + (b ? " · " : ""), ...(b ? [el("span", { className: "punkt" }), el("span", { className: "wort", textContent: b.kurz })] : []));
+    const n = this._naechste(uhren, !!b || this._cover || this._szene || this._kompakt), kurzUhr = uhren.length ? "⏱ " + (n || (aktiv ? aktiv + " aktiv" : "pausiert")) : "";
+    this._kachel.classList.toggle("kompakt", this._kompakt); this._kachel.classList.toggle("breit", !!b);
+    if (this._szene) {
+      this._kachel.classList.toggle("weg", !z.da);
+      const text = !z.da ? "Nicht verfügbar" : Date.now() < this._gestartetBis ? "Gestartet" : kurzUhr;
+      this._zustandEl.textContent = text; this._kachel.classList.toggle("ohne", !text);
+    } else if (this._cover || this._kompakt) {
+      this._zustandEl.replaceChildren(el("span", { className: "stand", textContent: this._zustandText(z, uhren.length > 0) }),
+        ...(kurzUhr ? [el("span", { className: "zeit", textContent: kurzUhr })] : []));
+      this._kachel.classList.toggle("ohnestand", this._cover && !this._zustandEl.textContent);
+      if (this._cover) this._fahrKnoepfe.forEach((x, i) => { x.disabled = !z.da || !this._kann([1, 8, 2][i]); });
+    }
+    this._uhrEl.hidden = this._cover || this._szene || this._kompakt;
+    if (this._uhrEl.hidden) this._uhrEl.replaceChildren();
+    else if (b) this._uhrEl.textContent = kurzUhr;
+    else this._uhrEl.replaceChildren(...(uhren.length ? [`⏱ ${aktiv ? aktiv + " aktiv" : "pausiert"}`, ...(n ? [el("br"), n] : [])] : []));
+    if (this._dialog.open && !this._form) {
+      const zeile = this._kopfTeile.bewegung;
+      zeile.hidden = !b;
+      if (b) { zeile.classList.toggle("bewegt", b.an); zeile.replaceChildren(el("span", { className: "punkt" }), el("span", { className: "wort", textContent: b.lang }), el("span", { className: "klein", textContent: b.seit })); }
+      this._kopfAktualisieren(z); this._zeilenAktualisieren();
+    }
+  }
+
+  /* ---------- Schalten ---------- */
+  async _dienst(dienst, daten = {}, ziel = this._config.entity) {
+    try {
+      await this._hass.callService(ziel.split(".")[0], dienst, { entity_id: ziel, ...daten });
+      if (!this._form) this._melden("");
+      return true;
+    } catch (e) { this._melden("Nicht geschaltet: " + fehlerText(e)); return false; }
+  }
+  async _starten() {                                               // Szene: Skript mit den Werten dieses Knopfs aufrufen
+    if (Date.now() < this._startSperre) return;                    // Doppeltipp startet nur einmal (Lamellen-Befehl während der Fahrt bricht sie ab)
+    this._startSperre = Date.now() + 1500;
+    try {
+      await this._hass.callService("script", this._config.entity.slice(7), { ...(this._config.daten || {}) });
+      this._gestartetBis = Date.now() + 2000; setTimeout(() => this._aktualisieren(), 2050);
+      if (this._dialog.open && !this._form) this._schliessen();
+      this._aktualisieren();
+    } catch (e) { this._startSperre = 0; this._melden("Nicht gestartet: " + fehlerText(e)); }
+  }
+  _fahren(eig) {                                                   // ▲ ■ ▼ für Kachel und Pop-up
+    const t = this._texte;
+    return [["▲", t.knopfAn, "open_cover"], ["■", "Stopp", "stop_cover"], ["▼", t.knopfAus, "close_cover"]]
+      .map(([zeichen, text, dienst]) => el("button", { type: "button", "aria-label": text, ...eig(zeichen, text), onclick: () => { if (Date.now() >= ruheBis) this._dienst(dienst); } }));
+  }
+  _umschalten(mitFinger = false) {
+    if (this._cover) {                                             // nicht aus Versehen fahren: Tippen öffnet nur das Pop-up
+      this._sperreKlickBis = Date.now() + DOPPELTIPP_MS;           // zweiter Tipp eines Doppeltipps darf darin nichts auslösen
+      return this._oeffnen(mitFinger);
+    }
+    if (this._szene) {
+      if (!this._config.frage) return this._starten();
+      this._sperreKlickBis = Date.now() + DOPPELTIPP_MS;
+      return this._oeffnen(mitFinger);
+    }
+    const z = this._zustand();
+    if (z.da) this._dienst(z.an ? "turn_off" : "turn_on");
+  }
+  _melden(text) {
+    if (this._dialog.open && this._fehlerEl) { this._fehlerEl.textContent = text; this._fehlerEl.hidden = !text; if (text) this._fehlerEl.scrollIntoView({ block: "nearest" }); }
+    else if (text) this.dispatchEvent(new CustomEvent("hass-notification", { bubbles: true, composed: true, detail: { message: text } }));
+  }
+
+  /* ---------- Pop-up: Übersicht ---------- */
+  _oeffnen(mitFinger = false) {
+    if (this._dialog.open) return;
+    this._mitFinger = mitFinger;                                   // danach kein Fokusrahmen um die Kachel; bei Tastatur bleibt er
+    if (this._speicher) this._speicher.laden();
+    this._dialog.showModal();
+    this._listeZeigen();
+  }
+  _schliessen() { ruheBis = Date.now() + DOPPELTIPP_MS; this._dialog.close(); }
+  _kopf(titel) {
+    this._fehlerEl = el("div", { className: "meldung", role: "alert", hidden: true });
+    return [el("div", { className: "kopf" }, el("h2", { textContent: titel }),
+      el("button", { className: "zu", type: "button", "aria-label": "Schließen", textContent: "✕", onclick: () => this._schliessen() })), this._fehlerEl];
+  }
+  _listeZeigen() {
+    this._form = null;
+    const t = this._texte, k = this._kopfTeile = {};
+    k.an = el("button", { className: "knopf", type: "button", textContent: t.knopfAn, onclick: () => this._dienst("turn_on") });
+    k.aus = el("button", { className: "knopf", type: "button", textContent: t.knopfAus, onclick: () => this._dienst("turn_off") });
+    k.start = this._szene ? el("button", { className: "knopf start", type: "button", textContent: "Jetzt starten", onclick: async () => { k.start.disabled = true; await this._starten(); k.start.disabled = false; } }) : null;
+    k.farbe = this._farbig ? el("button", { className: "knopf", type: "button", style: "width:100%;margin-top:12px", textContent: "Farbe und Weiß …", onclick: () => {
+      this._schliessen();                                          // das HA-Fenster läge sonst hinter dem Pop-up
+      this.dispatchEvent(new CustomEvent("hass-more-info", { bubbles: true, composed: true, detail: { entityId: this._config.entity } }));
+    } }) : null;
+    k.zustand = el("div", { className: "klein", style: "margin-top:10px" });
+    const stellen = (titel, dienst, optionen) => {                 // nach dem Stellen kurz den Wunschwert stehen lassen
+      const r = this._regler(titel, (p) => { r.warteBis = Date.now() + 3000; this._dienst(...dienst(p)); setTimeout(() => this._aktualisieren(), 3100); }, optionen);
+      return r;
+    };
+    k.regler = this._cover ? stellen(this._markise ? "Ausgefahren" : "Höhe", (p) => ["set_cover_position", { position: this._markise ? 100 - p : p }], { ...this._hoeheOptionen(), abbruchGilt: false })
+      : stellen("Helligkeit", (p) => ["turn_on", { brightness: zuHelligkeit(p) }]);
+    k.lamellen = this._cover ? stellen("Lamellen", (p) => ["set_cover_tilt_position", { tilt_position: p }], { ...this._lamellenOptionen(), abbruchGilt: false }) : null;
+    k.fahren = this._cover ? this._fahren((zeichen, text) => ({ className: "knopf", textContent: `${zeichen} ${text}` })) : null;
+    k.bewegung = el("div", { className: "bewegung" });
+    this._zeilenEl = el("div");
+    this._zeilenStand = null;
+    const bedienung = this._szene ? [this._config.frage ? el("p", { className: "frage", textContent: this._config.frage }) : null, k.start]
+      : [el("div", { className: "reihe kopfreihe" }, ...(k.fahren || [k.an, k.aus])), k.regler, k.lamellen, k.farbe];
+    this._innen.replaceChildren(...this._kopf(this._titel), ...bedienung.filter(Boolean), k.zustand, k.bewegung,
+      el("h3", { textContent: "Zeitschaltuhren" }), this._zeilenEl,
+      el("button", { className: "knopf haupt", type: "button", textContent: "+ Neue Zeitschaltuhr", onclick: () => this._formZeigen(null) }));
+    this._innen.scrollTop = 0;
+    this._aktualisieren();
+  }
+  _hoeheOptionen() { return { min: 0, worte: (p) => (this._markise ? `${p} % ausgefahren` : p ? `Höhe ${p} % offen` : "Höhe: geschlossen") }; }
+  _lamellenOptionen() { return { min: 0, worte: (p) => (p ? `Lamellen ${p} % offen` : "Lamellen: geschlossen") }; }
+  _regler(titel, fertig, { min = 1, worte: beschriften = (p) => `${titel} ${p} %`, abbruchGilt = true } = {}) {
+    const text = el("span"), dunkel = el("span", { className: "dunkel", "aria-hidden": "true" });   // dunkler Text nur über dem gelben Teil
+    const eingabe = el("input", { type: "range", min, max: 100, step: 1, "aria-label": titel });
+    const r = el("div", { className: "regler" }, eingabe, text, dunkel);
+    const zeigen = (breite, worte) => { r.style.setProperty("--w", breite + "%"); text.textContent = dunkel.textContent = worte; };
+    r.setzen = (p, beschriftung) => {
+      if (typeof p === "number" && p >= min) eingabe.value = p;
+      zeigen(p || 0, beschriftung || beschriften(p));
+    };
+    r.wert = () => Number(eingabe.value);
+    // Eigene Fingerbedienung: iOS lässt einen Browser-Regler nur am (hier unsichtbaren) Knopf ziehen. Tastatur läuft über das Eingabefeld.
+    // Die erste deutliche Bewegung entscheidet: waagerecht = Regler, senkrecht = Fenster scrollen (Regler bleibt stehen).
+    let zug = null;
+    const anX = (e) => { const b = r.getBoundingClientRect(); return Math.min(100, Math.max(min, Math.round((e.clientX - b.left) / b.width * 100))); };
+    const ende = (uebernehmen) => {
+      const z = zug; zug = null; r.zieht = false;
+      if (uebernehmen) fertig(r.wert());
+      else if (z) { eingabe.value = z.wert; zeigen(z.breite, z.worte); this._aktualisieren(); }   // Zustand kann sich inzwischen geändert haben
+    };
+    r.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || !e.isPrimary || Date.now() < this._sperreKlickBis) return;
+      zug = { x: e.clientX, y: e.clientY, richtung: e.pointerType === "mouse" ? "quer" : null, wert: r.wert(), breite: parseFloat(r.style.getPropertyValue("--w")) || 0, worte: text.textContent };
+      r.zieht = true;
+      try { r.setPointerCapture(e.pointerId); } catch (x) { /* ohne Capture geht es auch */ }
+    });
+    r.addEventListener("pointermove", (e) => {
+      if (!zug || !e.isPrimary) return;
+      const dx = Math.abs(e.clientX - zug.x), dy = Math.abs(e.clientY - zug.y);
+      if (!zug.richtung && Math.max(dx, dy) > 4) zug.richtung = dx >= dy ? "quer" : "hoch";
+      if (zug.richtung === "quer") r.setzen(anX(e));
+    });
+    r.addEventListener("pointerup", (e) => {
+      if (!zug || !e.isPrimary) return;
+      if (zug.richtung !== "hoch") r.setzen(anX(e));               // auch einfaches Antippen
+      ende(zug.richtung !== "hoch");
+    });
+    r.addEventListener("pointercancel", (e) => { if (zug && e.isPrimary) ende(abbruchGilt && zug.richtung === "quer"); });   // nimmt das Handy die Geste weg, gilt der gezogene Wert (nicht beim Fahren)
+    // iOS: waagerechtes Ziehen nicht als Schieben der Seite werten
+    let start = null;
+    r.addEventListener("touchstart", (e) => { start = e.touches.length === 1 ? { x: e.touches[0].clientX, y: e.touches[0].clientY, quer: null } : null; }, { passive: true });
+    r.addEventListener("touchmove", (e) => {
+      if (!start) return;
+      const dx = Math.abs(e.touches[0].clientX - start.x), dy = Math.abs(e.touches[0].clientY - start.y);
+      if (start.quer === null && ((zug && zug.richtung) || Math.max(dx, dy) > 4)) {                   // eine Entscheidung für Regler und Scrollen
+        start.quer = zug && zug.richtung ? zug.richtung === "quer" : dx >= dy;
+        if (zug) zug.richtung = start.quer ? "quer" : "hoch";
+      }
+      if (start.quer && e.cancelable) e.preventDefault();
+    }, { passive: false });
+    eingabe.addEventListener("input", () => { r.zieht = true; r.setzen(r.wert()); });
+    eingabe.addEventListener("change", () => { r.zieht = false; fertig(r.wert()); });
+    return r;
+  }
+  _kopfAktualisieren(z) {
+    const k = this._kopfTeile;
+    if (this._szene) { k.start.hidden = !z.da; k.zustand.hidden = z.da; k.zustand.textContent = "Nicht verfügbar"; return; }
+    if (this._cover) {
+      k.fahren.forEach((x, i) => { x.disabled = !z.da || !this._kann([1, 8, 2][i]); x.classList.toggle("gewaehlt", (i === 0 && z.faehrt === "an") || (i === 2 && z.faehrt === "aus")); });
+      k.regler.hidden = !this._hatHoehe || !z.da; k.lamellen.hidden = !this._hatLamellen || !z.da;
+      k.zustand.hidden = (z.bekannt && !z.faehrt) || (z.da && this._config.zustand === false); k.zustand.textContent = this._zustandText(z);
+      const setzen = (r, p, titel) => { if (!r.zieht && !(Date.now() < r.warteBis)) r.setzen(p === null ? 0 : p, p === null ? titel + " –" : null); };
+      setzen(k.regler, z.hoehe === null ? null : this._markise ? 100 - z.hoehe : z.hoehe, this._markise ? "Ausgefahren" : "Höhe"); setzen(k.lamellen, z.lamellen, "Lamellen");
+      return;
+    }
+    k.an.classList.toggle("gewaehlt", z.bekannt && z.an); k.aus.classList.toggle("gewaehlt", z.bekannt && !z.an);
+    k.an.setAttribute("aria-pressed", z.bekannt && z.an); k.aus.setAttribute("aria-pressed", z.bekannt && !z.an);
+    k.an.disabled = k.aus.disabled = !z.da;
+    k.regler.hidden = !this._dimmbar || !z.da;
+    k.zustand.hidden = z.da && z.bekannt; k.zustand.textContent = this._zustandText(z);
+    if (!k.regler.zieht && !(Date.now() < k.regler.warteBis)) k.regler.setzen(z.an ? z.prozent : 0, z.an && z.prozent ? null : "Helligkeit –");
+  }
+  _zeilenAktualisieren() {
+    const s = this._speicher, uhren = this._uhren();
+    const stand = JSON.stringify([s && s.fehler, !!(s && s.liste), uhren]);
+    if (stand === this._zeilenStand) return;                       // nichts Neues → Zeilen nicht unter dem Finger austauschen
+    this._zeilenStand = stand;
+    const teile = [];
+    if (s && s.fehler) teile.push(el("div", { className: "meldung", textContent: "Zeitschaltuhren nicht erreichbar: " + s.fehler }));
+    else if (!s || !s.liste) teile.push(el("div", { className: "leer klein", textContent: "Wird geladen …" }));
+    else if (!uhren.length) teile.push(el("div", { className: "leer klein", textContent: "Noch keine Zeitschaltuhr angelegt." }));
+    for (const u of uhren) {
+      const phasen = this._phasen(u), start = u.timeslots[0].start, texte = this._aktionTexte(u);
+      const zeit = /^\d\d:\d\d/.test(start) ? start.slice(0, 5) : /sunrise/.test(start) ? "☀ auf" : "☀ unter", bis = phasen && phasen[1] && phasen[1].start.slice(0, 5);
+      const an = el("button", { className: "schalter", type: "button", role: "switch", "aria-checked": String(!!u.enabled), "aria-label": `${zeit} ${bis ? `bis ${bis} ` : ""}${texte.join(", ")} aktiv` }, el("i"));
+      an.addEventListener("click", async () => {
+        an.disabled = true;
+        await this._dienst(u.enabled ? "turn_off" : "turn_on", {}, u.entity_id);
+        an.disabled = false; if (this._speicher) this._speicher.spaeter();
+      });
+      teile.push(el("div", { className: "zeile" + (u.enabled ? "" : " pause") },
+        el("button", { className: "auf", type: "button", onclick: () => phasen ? this._formZeigen(u)
+          : this._melden("Dieser Zeitplan enthält mehr, als hier einstellbar ist. Bitte in der Scheduler-Karte ändern.") },
+          el("strong", {}, zeit, bis ? el("span", { textContent: bis }) : null), el("div", {}, ...texte.map((x) => el("div", { textContent: x })), el("div", { className: "klein", textContent: tageText(u.weekdays) + (u.enabled ? "" : " · pausiert") }))),
+        an));
+    }
+    this._zeilenEl.replaceChildren(...teile);
+  }
+
+  /* ---------- Pop-up: anlegen und ändern ---------- */
+  _formZeigen(u) {
+    const schaltzeiten = u ? this._phasen(u) : [];
+    if (!schaltzeiten) return this._melden("Diese Zeitschaltuhr lässt sich gerade nicht ändern, weil das Gerät nicht alle Angaben meldet.");   // z. B. Gerät inzwischen ausgefallen
+    const [p1, p2] = schaltzeiten;
+    const f = this._form = { id: u && u.schedule_id, tage: u ? tageListe(u.weekdays) : [...ALLE] };
+    const zeitfeld = (value, name) => el("input", { type: "time", required: true, value, "aria-label": name });
+    const zeit = zeitfeld(p1 ? p1.start.slice(0, 5) : naechsteStunde(), "Uhrzeit");
+    const beginn = this._wahl(p1, "an", () => zeigen());
+    // Zeitbereich: zugeklappt = eine Schaltzeit wie immer, aufgeklappt = zweite Schaltzeit mit eigener Aktion
+    let offen = !!p2, bis = null, danach = null, bisSelbst = !!p2, danachSelbst = !!p2;
+    const satz = el("div", { className: "klein satz" }), pfeil = el("span", { "aria-hidden": "true" });
+    const bereichKnopf = el("button", { className: "klappe", type: "button", onclick: () => {
+      offen = !offen; bereichBauen(); zeigen();
+      if (offen) bereich.scrollIntoView({ block: "nearest" });
+    } }, el("span", { textContent: "Zeitbereich" }), pfeil);
+    const inhaltEl = el("div"), bereich = el("div", { className: "bereich" }, bereichKnopf, inhaltEl);
+    const bereichBauen = () => {
+      if (offen && !bis) {
+        bis = zeitfeld(p2 ? p2.start.slice(0, 5) : "", "Bis");
+        ["input", "change"].forEach((t) => bis.addEventListener(t, () => { bisSelbst = true; zeigen(); }));
+        danach = this._wahl(p2, "aus", () => { danachSelbst = true; zeigen(); });
+      }
+      inhaltEl.replaceChildren(...(offen ? [el("div", { className: "feld", textContent: "Bis" }), bis, el("div", { className: "feld", textContent: "Danach" }), ...danach.teile, satz] : []));
+    };
+    ["input", "change"].forEach((t) => zeit.addEventListener(t, () => zeigen()));
+    const tage = TAGE.map(([wert, text]) => { const b = el("button", { className: "tag", type: "button", textContent: text, onclick: () => { f.tage = ALLE.filter((x) => (x === wert) !== f.tage.includes(x)); zeigen(); } }); b.wert = wert; return b; });
+    const kurz = [["Täglich", ALLE], ["Mo–Fr", WERKTAGE], ["Sa, So", WOCHENENDE]]
+      .map(([text, l]) => el("button", { className: "knopf", type: "button", textContent: text, onclick: () => { f.tage = [...l]; zeigen(); } }));
+    const zeigen = () => {
+      this._melden("");                                            // nach jeder Änderung ist die alte Meldung überholt
+      tage.forEach((b) => b.setAttribute("aria-pressed", f.tage.includes(b.wert)));
+      bereich.classList.toggle("offen", offen); bereichKnopf.setAttribute("aria-expanded", offen); pfeil.textContent = offen ? "▲" : bis ? "ohne Ende ▼" : "▼";
+      if (!offen) return;
+      const da = /^\d\d:\d\d/.test(zeit.value);
+      if (!bisSelbst && da) { const m = (minuten(zeit.value) + 60) % 1440; bis.value = `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`; }
+      if (!danachSelbst) danach.setzen(beginn.aktion() === "aus" || (this._markise && beginn.aktion() === "prozent") ? "an" : "aus");   // Vorgabe: das Gegenteil; Markise fährt wieder ein
+      satz.textContent = da && bis.value ? `Um ${zeit.value.slice(0, 5)} ${klein1(this._phaseText(beginn.phase()))}, um ${bis.value.slice(0, 5)}${bis.value <= zeit.value ? " am nächsten Tag" : ""} ${klein1(this._phaseText(danach.phase()))}.` : "";
+    };
+    bereichBauen();
+    const speichern = el("button", { className: "knopf haupt", type: "button", style: "margin-top:24px", textContent: "Speichern" });
+    const weg = u ? el("button", { className: "knopf weg", type: "button", textContent: "Löschen" }) : null;
+    const absenden = async (pfad, daten) => {
+      this._melden(""); speichern.disabled = true; if (weg) weg.disabled = true;
+      try {
+        if (f.id && this._speicher) {                              // inzwischen anderswo gelöscht oder geändert? Der Scheduler meldet das nicht
+          await this._speicher.laden();
+          if (this._speicher.fehler) throw new Error(this._speicher.fehler);
+          const jetzt = this._speicher.liste.find((s) => s.schedule_id === f.id);
+          if (!jetzt) throw new Error("Diese Zeitschaltuhr wurde inzwischen gelöscht.");
+          if (inhalt(jetzt) !== inhalt(u)) throw new Error("Diese Zeitschaltuhr wurde inzwischen an anderer Stelle geändert. Bitte neu öffnen.");
+        }
+        await this._hass.callApi("POST", "scheduler/" + pfad, daten);
+        if (this._speicher) { await this._speicher.laden(); this._speicher.spaeter(); }
+        if (this._form === f) this._listeZeigen();
+      } catch (e) {
+        if (this._form === f) { this._melden("Nicht gespeichert: " + fehlerText(e)); speichern.disabled = false; if (weg) weg.disabled = false; }
+      }
+    };
+    speichern.addEventListener("click", () => {
+      if (!/^\d\d:\d\d/.test(zeit.value)) return this._melden("Bitte eine Uhrzeit wählen.");
+      if (!f.tage.length) return this._melden("Bitte mindestens einen Wochentag wählen.");
+      if (offen && !/^\d\d:\d\d/.test(bis.value)) return this._melden("Bitte bei „Bis“ eine Uhrzeit wählen.");
+      const phasen = this._szene ? [{ z: zeit.value, a: { service: this._config.entity, service_data: { ...(this._config.daten || {}) } } }]
+        : [{ z: zeit.value, ...beginn.phase() }, ...(offen ? [{ z: bis.value, ...danach.phase() }] : [])];
+      const timeslots = [];
+      for (const { z, a, b } of phasen) {
+        timeslots.push({ start: z.slice(0, 5) + ":00", actions: [a] });
+        if (!b) continue;
+        const start = plusMinuten(z, LAMELLEN_NACH_MIN);
+        if (!start) return this._melden("Bitte eine Uhrzeit bis 23:57 wählen, die Lamellen folgen 2 Minuten später.");
+        timeslots.push({ start, actions: [b] });
+      }
+      if (offen) {
+        const dauer = (minuten(bis.value) - minuten(zeit.value) + 1440) % 1440, brauchen = (p) => ABSTAND_MIN + (p.b ? LAMELLEN_NACH_MIN : 0);
+        if (!dauer) return this._melden("„Bis“ muss eine andere Uhrzeit sein als der Beginn.");
+        if (bis.value < zeit.value && f.tage.length < 7) return this._melden("Über Mitternacht geht der Zeitbereich nur mit „Täglich“.");
+        if (dauer < brauchen(phasen[0])) return this._melden(`Der Zeitbereich muss mindestens ${brauchen(phasen[0])} Minuten lang sein.`);
+        if (1440 - dauer < brauchen(phasen[1])) return this._melden(`Zwischen Ende und nächstem Beginn müssen mindestens ${brauchen(phasen[1])} Minuten liegen.`);
+      }
+      const daten = { weekdays: f.tage.length === 7 ? ["daily"] : f.tage, repeat_type: "repeat", timeslots };
+      absenden(f.id ? "edit" : "add", f.id ? { ...daten, schedule_id: f.id } : daten);
+    });
+    if (weg) weg.addEventListener("click", () => {
+      if (!weg.classList.contains("sicher")) { weg.classList.add("sicher"); weg.textContent = "Wirklich löschen?"; return; }
+      absenden("remove", { schedule_id: f.id });
+    });
+    this._innen.replaceChildren(...this._kopf(u ? "Zeitschaltuhr ändern" : "Neue Zeitschaltuhr"),
+      el("div", { className: "klein", textContent: this._titel }),
+      el("div", { className: "feld", textContent: "Uhrzeit" }), zeit,
+      ...(this._szene ? [] : [el("div", { className: "feld", textContent: "Aktion" }), ...beginn.teile, bereich]),
+      el("div", { className: "feld", textContent: "Wochentage" }), el("div", { className: "tage" }, ...tage), el("div", { className: "reihe kurz" }, ...kurz),
+      ...[this._config.frage ? "Die Zeitschaltuhr startet ohne Rückfrage: " + this._titel + "." : null, this._config.hinweis].filter(Boolean).map((h) => el("div", { className: "leer klein hinweis", style: "margin:18px 0 0", textContent: h })),
+      speichern, el("div", { className: "reihe", style: "margin-top:10px" },
+        el("button", { className: "knopf", type: "button", textContent: "Abbrechen", onclick: () => this._listeZeigen() }), weg));
+    this._innen.scrollTop = 0;
+    zeigen();
+  }
+  // Aktion einer Schaltzeit im Formular: Knöpfe und Regler; phase = vorhandene Schaltzeit oder leer
+  _wahl(phase, vorgabe, geaendert) {
+    const { a, b } = phase || {}, t = this._texte, sagt = (d) => !!a && a.service.endsWith(d), hell = a && a.service_data && a.service_data.brightness;
+    let aktion = !a ? vorgabe : sagt("turn_off") || sagt("close_cover") ? "aus" : sagt("set_cover_position") || hell ? "prozent" : "an";
+    // erst nach dem Antippen melden, sonst rückt der Inhalt unter dem Finger weg und der Tipp trifft einen Wochentag
+    const spaeter = () => setTimeout(geaendert, 100);
+    const regler = this._cover ? this._regler(this._markise ? "Ausgefahren" : "Höhe", spaeter, this._hoeheOptionen()) : this._regler("Helligkeit", spaeter);
+    const lamellen = this._cover && this._hatLamellen ? this._regler("Lamellen", spaeter, this._lamellenOptionen()) : null;
+    if (lamellen) lamellen.setzen(b ? b.service_data.tilt_position : 50);
+    if (this._cover) { const p = sagt("set_cover_position") ? a.service_data.position : 50; regler.setzen(this._markise ? 100 - p : p); }
+    else regler.setzen(hell ? zuProzent(hell) : 50);
+    const knoepfe = [["an", t === TEXTE.normal ? t.knopfAn : t.tuAn], ["aus", t === TEXTE.normal ? t.knopfAus : t.tuAus], ...(this._dimmbar ? [["prozent", "Prozent"]] : this._hatHoehe ? [["prozent", "Position"]] : [])]
+      .map(([wert, text]) => { const k = el("button", { className: "knopf", type: "button", textContent: text, onclick: () => { setzen(wert); geaendert(); } }); k.wert = wert; return k; });
+    const setzen = (wert) => {
+      aktion = wert;
+      knoepfe.forEach((k) => { k.classList.toggle("gewaehlt", k.wert === wert); k.setAttribute("aria-pressed", k.wert === wert); });
+      regler.hidden = wert !== "prozent";
+      if (lamellen) lamellen.hidden = regler.hidden;
+    };
+    setzen(aktion);
+    const tun = (service, service_data = {}) => ({ service, entity_id: this._config.entity, service_data });
+    return {
+      teile: [el("div", { className: "reihe" }, ...knoepfe), regler, ...(lamellen ? [lamellen] : [])], setzen, aktion: () => aktion,
+      phase: () => {
+        if (!this._cover) return { a: tun(`${this._config.entity.split(".")[0]}.${aktion === "aus" ? "turn_off" : "turn_on"}`, aktion === "prozent" ? { brightness: zuHelligkeit(regler.wert()) } : {}), b: null };
+        if (aktion !== "prozent") return { a: tun(aktion === "an" ? "cover.open_cover" : "cover.close_cover"), b: null };
+        return { a: tun("cover.set_cover_position", { position: this._markise ? 100 - regler.wert() : regler.wert() }), b: lamellen ? tun("cover.set_cover_tilt_position", { tilt_position: lamellen.wert() }) : null };
+      },
+    };
+  }
+}
+
+if (!customElements.get("zeitschalt-kachel")) {
+  customElements.define("zeitschalt-kachel", ZeitschaltKachel);
+  window.customCards = window.customCards || [];
+  window.customCards.push({ type: "zeitschalt-kachel", name: "Zeitschalt-Kachel", description: "Schalten, dimmen, Rollläden fahren, Szenen starten und Zeitschaltuhren direkt am Gerät" });
+  console.info(`Zeitschalt-Kachel ${VERSION}`);
+}
