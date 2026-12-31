@@ -1,0 +1,17 @@
+# Nur von Hand starten (Actions → Validate). Erst sinnvoll, wenn das Projekt öffentlich ist.
+name: Validate
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  validate-marketplace:
+    runs-on: "ubuntu-latest"
+    steps:
+      - name: Marketplace validation
+        uses: "hacs/action@main"
+        with:
+          category: "plugin"
+          ignore: "issues"   # kein Support: Fehlermeldungen (Issues) sind abgeschaltet; für den Katalog müssten sie an sein
