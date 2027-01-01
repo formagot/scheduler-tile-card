@@ -3,6 +3,7 @@
  * Rollläden, Raffstores, Markisen: ▲ ■ ▼ auf der Kachel, Tippen = Pop-up mit Höhe, Lamellen und Zeitschaltuhren.
  * Szenenknopf (script.…): Tippen startet, lange drücken = Pop-up mit Zeitschaltuhren dieser Szene.
  * Zeitbereich (aufklappbar): zweite Schaltzeit in derselben Uhr mit eigener Aktion, z. B. 08:00 ein, 09:00 auf 30 %.
+ * Sonnenzeiten: Zeitpunkt = Uhrzeit, Sonnenaufgang oder Sonnenuntergang ± Minuten; ausgerechnet wird jeden Tag im Scheduler aus sun.sun.
  * Gespeichert und geschaltet wird im Scheduler (nielsfaber/scheduler-component); diese Datei ist nur die Oberfläche.
  * Ohne diese Kachel laufen die Uhren weiter und sind in der Scheduler-Karte änderbar.
  *
@@ -24,7 +25,7 @@
  * bewegung: binary_sensor.…  optional: Bewegungsanzeige einer Melder-Sperre
  * erfassung: false optional: Die Sperre schaltet die ganze Bewegungserkennung ab → bei Sperre „Bewegung nicht erfasst“ anzeigen
  */
-const VERSION = "1.5.0";
+const VERSION = "1.6.0";
 const TAGE = [["mon", "Mo"], ["tue", "Di"], ["wed", "Mi"], ["thu", "Do"], ["fri", "Fr"], ["sat", "Sa"], ["sun", "So"]];
 const ALLE = TAGE.map((t) => t[0]), WERKTAGE = ALLE.slice(0, 5), WOCHENENDE = ALLE.slice(5);
 const BEREICHE = ["light", "switch", "input_boolean", "cover", "script"];
@@ -47,8 +48,44 @@ function tageListe(w) {
 }
 // Raffstore: Lamellen als zweite Schaltzeit. Kommt der Befehl während der Fahrt, bricht mancher Aktor sie ab
 const LAMELLEN_NACH_MIN = 2;
-const plusMinuten = (z, n) => { const m = Number(z.slice(0, 2)) * 60 + Number(z.slice(3, 5)) + n; return m < 1440 ? `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}:00` : null; };
 const minuten = (z) => Number(z.slice(0, 2)) * 60 + Number(z.slice(3, 5));
+const uhrText = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+/* ---------- Sonnenzeiten: „sunset+00:30:00“ wie im Scheduler ---------- */
+const SONNE = { sunrise: { wort: "Sonnenaufgang", knopf: "Aufgang", feld: "next_rising", icon: "mdi:weather-sunset-up" }, sunset: { wort: "Sonnenuntergang", knopf: "Untergang", feld: "next_setting", icon: "mdi:weather-sunset-down" } };
+const VERSATZ_MAX = 240, SPIEL_MIN = 3;                            // Spiel: nach dem Untergang rechnet der Scheduler schon mit dem Wert von morgen (1–2 Minuten anders)
+// Bei genau 0 schaltet der Scheduler zweimal, solange der Untergang (Frühjahr) bzw. Aufgang (Herbst) täglich später wird: Kurz nach dem Schalten
+// rechnet er mit dem späteren Wert von morgen. Deshalb steht 0 als +1 und -1 als -2 Minuten im Zeitplan.
+// Folgen die Lamellen nach 2 Minuten, braucht es 4 Minuten Abstand, sonst fällt eine der beiden Schaltzeiten aus (Jahr mit dem Ablauf von Scheduler 3.3.9 durchgerechnet)
+const sicher = (v, lamellen) => (lamellen && Math.abs(v) < 4 ? (v < 0 ? -4 : 4) : v === 0 ? 1 : v === -1 ? -2 : v);
+const sonne = (z) => { const m = /^(sunrise|sunset)([+-])(\d\d):(\d\d):00$/.exec(z || ""); if (!m) return null; const v = (m[2] === "-" ? -1 : 1) * (m[3] * 60 + +m[4]); return { art: m[1], echt: v, versatz: v === 1 ? 0 : v }; };
+const sonnenZeit = (art, v) => `${art}${v < 0 ? "-" : "+"}${uhrText(Math.abs(v))}:00`;
+const versatzText = (v) => (v ? ` ${v < 0 ? "−" : "+"}${Math.abs(v)} Min.` : "");
+const plusMinuten = (z, n) => { const s = sonne(z); if (s) return sonnenZeit(s.art, s.echt + n); const m = minuten(z) + n; return m < 1440 ? uhrText(m) + ":00" : null; };
+const zeitSatz = (z) => { const s = sonne(z); return !s ? `um ${z.slice(0, 5)}` : !s.versatz ? `bei ${SONNE[s.art].wort}` : `${Math.abs(s.versatz)} Min. ${s.versatz < 0 ? "vor" : "nach"} ${SONNE[s.art].wort}`; };
+const zonen = new Map();
+function ortsMinuten(d, zone) {                                    // Uhrzeit in der Zeitzone von Home Assistant, nicht in der des Handys
+  if (!zonen.has(zone)) zonen.set(zone, new Intl.DateTimeFormat("de-DE", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: zone || undefined }));
+  const t = Object.fromEntries(zonen.get(zone).formatToParts(d).map((x) => [x.type, +x.value]));
+  return t.hour * 60 + t.minute;
+}
+// Auf- und Untergang für jeden Tag des Jahres (übliche Näherung, auf wenige Minuten genau): nur zum Prüfen, ob ein Zeitbereich im Jahreslauf umkippt
+let jahr = null;
+function sonnenJahr(c) {
+  const key = [c.latitude, c.longitude, c.time_zone].join(), rad = Math.PI / 180;
+  if (jahr && jahr.key === key) return jahr;
+  jahr = { key, sunrise: [], sunset: [] };
+  const y = new Date().getFullYear();
+  for (let n = 0; n < 365; n++) {
+    const g = 2 * Math.PI * n / 365;
+    const gleichung = 229.18 * (0.000075 + 0.001868 * Math.cos(g) - 0.032077 * Math.sin(g) - 0.014615 * Math.cos(2 * g) - 0.040849 * Math.sin(2 * g));
+    const dekl = 0.006918 - 0.399912 * Math.cos(g) + 0.070257 * Math.sin(g) - 0.006758 * Math.cos(2 * g) + 0.000907 * Math.sin(2 * g) - 0.002697 * Math.cos(3 * g) + 0.00148 * Math.sin(3 * g);
+    const h = Math.acos(Math.cos(90.833 * rad) / (Math.cos(c.latitude * rad) * Math.cos(dekl)) - Math.tan(c.latitude * rad) * Math.tan(dekl)) / rad;
+    if (isNaN(h)) continue;                                        // Polartag oder Polarnacht
+    const um = (w) => ortsMinuten(new Date(Date.UTC(y, 0, 1 + n) + (720 - 4 * (c.longitude + w) - gleichung) * 6e4), c.time_zone);
+    jahr.sunrise.push(um(h)); jahr.sunset.push(um(-h));
+  }
+  return jahr;
+}
 const ABSTAND_MIN = 2;                                             // der Scheduler wartet nach jeder Schaltzeit 1 Minute und übersieht, was in dieser Zeit liegt
 const klein1 = (t) => (t.startsWith("Melder") ? t : t[0].toLowerCase() + t.slice(1));
 const naechsteStunde = () => String((new Date().getHours() + 1) % 24).padStart(2, "0") + ":00";
@@ -166,6 +203,11 @@ input[type=time]{width:100%;height:62px;border:0;border-radius:12px;background:v
  display:block;min-width:0;max-width:100%;margin:0;-webkit-appearance:none;appearance:none}
 input[type=time]::-webkit-date-and-time-value{text-align:center;margin:0}
 @supports (-webkit-touch-callout:none){input[type=time]{display:flex;align-items:center}input[type=time]::-webkit-date-and-time-value{flex:1}}
+.zeitpunkt{gap:6px;margin-bottom:10px}.zeitpunkt .knopf{min-width:0;padding:8px 2px;font-size:14px;display:flex;align-items:center;justify-content:center;gap:3px;--mdc-icon-size:16px}
+.zeitpunkt .knopf.gewaehlt{background:var(--zk-akzent);color:var(--text-primary-color,#fff)}
+.versatz .knopf{user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}.versatz .knopf[aria-label^="5"]{flex:0 0 58px;font-size:24px;line-height:1}
+.versatz input{flex:1;min-width:0;height:50px;border:0;border-radius:12px;background:var(--zk-flaeche);color:inherit;font:inherit;font-size:18px;text-align:center}.heute{margin-top:8px}
+.sonne{display:flex;align-items:center;gap:4px;--mdc-icon-size:15px}.sonne ha-icon{flex:none}
 .tage{display:flex;gap:5px;margin-bottom:10px}.tag{flex:1;min-width:0;height:44px;border-radius:22px;padding:0;background:var(--zk-flaeche)}
 .tag[aria-pressed=true]{background:var(--zk-akzent);color:var(--text-primary-color,#fff)}
 .kurz .knopf{min-height:44px;font-weight:500;font-size:14px}
@@ -313,15 +355,39 @@ class ZeitschaltKachel extends HTMLElement {
     const id = this._config.entity, daten = this._config.daten;
     const meine = this._szene ? (a) => (a.service === id && gleicheDaten(a.service_data, daten)) || (!daten && [].concat(a.entity_id || []).includes(id))
       : (a) => [].concat(a.entity_id || []).includes(id);
-    const start = (s) => s.timeslots[0].start || "";
+    const start = (s) => this._uhrzeit(s.timeslots[0].start) || "99";
     return ((this._speicher && this._speicher.liste) || [])
       .filter((s) => s.timeslots.some((t) => t.actions.some(meine)))
       .sort((a, b) => start(a).localeCompare(start(b)));
   }
+  /* ---------- Sonnenzeiten ---------- */
+  _sonneRoh(art) {                                                 // nächster Auf- oder Untergang als Minute des Tages, null = Home Assistant meldet keinen
+    const s = this._hass.states["sun.sun"], d = s && new Date(s.attributes[SONNE[art].feld]);
+    return d && !isNaN(d) ? ortsMinuten(d, (this._hass.config || {}).time_zone) : null;
+  }
+  _uhrzeit(z) {                                                    // „17:00“, bei Sonnenzeiten mit dem nächsten Auf- oder Untergang gerechnet; "" = unbekannt
+    if (/^\d\d:\d\d/.test(z || "")) return z.slice(0, 5);
+    const s = sonne(z), m = s && this._sonneRoh(s.art);
+    return m === null ? "" : uhrText(Math.min(1439, Math.max(0, m + s.echt)));
+  }
+  _jahreszeiten(z) {                                               // Minute des Tages für jeden Tag des Jahres; bei Sonnenzeiten auch < 0 oder > 1439 möglich
+    const s = sonne(z), c = this._hass.config || {};
+    if (!s) return Array(365).fill(minuten(z));
+    const l = typeof c.latitude === "number" && typeof c.longitude === "number" ? sonnenJahr(c)[s.art] : [], heute = this._sonneRoh(s.art);
+    return (l.length === 365 ? l : Array(365).fill(heute === null ? 720 : heute)).map((m) => m + s.echt);
+  }
+  _lage(von, bis) {                                                // nacht: Ende immer am nächsten Tag (true), nie (false) oder je nach Jahreszeit (null)
+    const a = this._jahreszeiten(von), d = this._jahreszeiten(bis).map((e, i) => e - a[i]), dauer = d.map((x) => (x + 1440) % 1440);
+    return { nacht: d.every((x) => x < 0) ? true : d.every((x) => x > 0) ? false : null, kurz: Math.min(...dauer), lang: Math.max(...dauer) };
+  }
+  _sonnenZeilen(phasen) {                                          // Liste: „Sonnenuntergang +30 Min.“
+    return phasen.map((p, i) => [sonne(p.start), phasen.length > 1 ? (i ? "Ende: " : "Beginn: ") : ""]).filter(([s]) => s)
+      .map(([s, wo]) => el("div", { className: "klein sonne" }, el("ha-icon", { icon: SONNE[s.art].icon }), wo + SONNE[s.art].wort + versatzText(s.versatz)));
+  }
   _phasen(s) {                                                    // [{ i, start, a, b }] für Beginn und Ende (b = Lamellen); null = enthält mehr, als das Formular verlustfrei ändern kann
     if (s.start_date || s.end_date || s.repeat_type !== "repeat") return null;
     if ((s.weekdays || []).some((w) => w === "workday" || w === "weekend")) return null;
-    if (s.timeslots.some((t) => !/^\d\d:\d\d:\d\d$/.test(t.start) || t.stop || (t.conditions || []).length || t.actions.length !== 1)) return null;
+    if (s.timeslots.some((t) => !(/^\d\d:\d\d:\d\d$/.test(t.start) || sonne(t.start)) || t.stop || (t.conditions || []).length || t.actions.length !== 1)) return null;
     const l = [];
     for (let i = 0; i < s.timeslots.length; i++) {
       const { start, actions: [a] } = s.timeslots[i];
@@ -336,7 +402,7 @@ class ZeitschaltKachel extends HTMLElement {
       l.push(p);
     }
     if (!l.length || l.length > (this._szene ? 1 : 2)) return null;
-    return l[1] && l[1].start <= l[0].start && tageListe(s.weekdays).length < 7 ? null : l;   // über Mitternacht nur täglich
+    return l[1] && tageListe(s.weekdays).length < 7 && this._lage(l[0].start, l[1].start).nacht !== false ? null : l;   // über Mitternacht nur täglich
   }
   _bekannteAktion(a) {
     const id = this._config.entity, daten = a.service_data || {}, k = Object.keys(daten);
@@ -631,7 +697,7 @@ class ZeitschaltKachel extends HTMLElement {
   }
   _zeilenAktualisieren() {
     const s = this._speicher, uhren = this._uhren();
-    const stand = JSON.stringify([s && s.fehler, !!(s && s.liste), uhren]);
+    const stand = JSON.stringify([s && s.fehler, !!(s && s.liste), uhren, uhren.map((u) => this._uhrzeit(u.timeslots[0].start))]);
     if (stand === this._zeilenStand) return;                       // nichts Neues → Zeilen nicht unter dem Finger austauschen
     this._zeilenStand = stand;
     const teile = [];
@@ -639,8 +705,8 @@ class ZeitschaltKachel extends HTMLElement {
     else if (!s || !s.liste) teile.push(el("div", { className: "leer klein", textContent: "Wird geladen …" }));
     else if (!uhren.length) teile.push(el("div", { className: "leer klein", textContent: "Noch keine Zeitschaltuhr angelegt." }));
     for (const u of uhren) {
-      const phasen = this._phasen(u), start = u.timeslots[0].start, texte = this._aktionTexte(u);
-      const zeit = /^\d\d:\d\d/.test(start) ? start.slice(0, 5) : /sunrise/.test(start) ? "☀ auf" : "☀ unter", bis = phasen && phasen[1] && phasen[1].start.slice(0, 5);
+      const phasen = this._phasen(u), start = u.timeslots[0].start || "", texte = this._aktionTexte(u);
+      const zeit = this._uhrzeit(start) || (/sun/.test(start) ? "☀" : "–"), bis = phasen && phasen[1] && (this._uhrzeit(phasen[1].start) || "☀");
       const an = el("button", { className: "schalter", type: "button", role: "switch", "aria-checked": String(!!u.enabled), "aria-label": `${zeit} ${bis ? `bis ${bis} ` : ""}${texte.join(", ")} aktiv` }, el("i"));
       an.addEventListener("click", async () => {
         an.disabled = true;
@@ -650,7 +716,7 @@ class ZeitschaltKachel extends HTMLElement {
       teile.push(el("div", { className: "zeile" + (u.enabled ? "" : " pause") },
         el("button", { className: "auf", type: "button", onclick: () => phasen ? this._formZeigen(u)
           : this._melden("Dieser Zeitplan enthält mehr, als hier einstellbar ist. Bitte in der Scheduler-Karte ändern.") },
-          el("strong", {}, zeit, bis ? el("span", { textContent: bis }) : null), el("div", {}, ...texte.map((x) => el("div", { textContent: x })), el("div", { className: "klein", textContent: tageText(u.weekdays) + (u.enabled ? "" : " · pausiert") }))),
+          el("strong", {}, zeit, bis ? el("span", { textContent: bis }) : null), el("div", {}, ...texte.map((x) => el("div", { textContent: x })), ...this._sonnenZeilen(phasen || [{ start }]), el("div", { className: "klein", textContent: tageText(u.weekdays) + (u.enabled ? "" : " · pausiert") }))),
         an));
     }
     this._zeilenEl.replaceChildren(...teile);
@@ -662,8 +728,7 @@ class ZeitschaltKachel extends HTMLElement {
     if (!schaltzeiten) return this._melden("Diese Zeitschaltuhr lässt sich gerade nicht ändern, weil das Gerät nicht alle Angaben meldet.");   // z. B. Gerät inzwischen ausgefallen
     const [p1, p2] = schaltzeiten;
     const f = this._form = { id: u && u.schedule_id, tage: u ? tageListe(u.weekdays) : [...ALLE] };
-    const zeitfeld = (value, name) => el("input", { type: "time", required: true, value, "aria-label": name });
-    const zeit = zeitfeld(p1 ? p1.start.slice(0, 5) : naechsteStunde(), "Uhrzeit");
+    const zeit = this._zeitwahl(p1 ? p1.start : naechsteStunde(), "Uhrzeit", () => zeigen());
     const beginn = this._wahl(p1, "an", () => zeigen());
     // Zeitbereich: zugeklappt = eine Schaltzeit wie immer, aufgeklappt = zweite Schaltzeit mit eigener Aktion
     let offen = !!p2, bis = null, danach = null, bisSelbst = !!p2, danachSelbst = !!p2;
@@ -675,13 +740,11 @@ class ZeitschaltKachel extends HTMLElement {
     const inhaltEl = el("div"), bereich = el("div", { className: "bereich" }, bereichKnopf, inhaltEl);
     const bereichBauen = () => {
       if (offen && !bis) {
-        bis = zeitfeld(p2 ? p2.start.slice(0, 5) : "", "Bis");
-        ["input", "change"].forEach((t) => bis.addEventListener(t, () => { bisSelbst = true; zeigen(); }));
+        bis = this._zeitwahl(p2 ? p2.start : "", "Bis", () => { bisSelbst = true; zeigen(); });
         danach = this._wahl(p2, "aus", () => { danachSelbst = true; zeigen(); });
       }
-      inhaltEl.replaceChildren(...(offen ? [el("div", { className: "feld", textContent: "Bis" }), bis, el("div", { className: "feld", textContent: "Danach" }), ...danach.teile, satz] : []));
+      inhaltEl.replaceChildren(...(offen ? [el("div", { className: "feld", textContent: "Bis" }), ...bis.teile, el("div", { className: "feld", textContent: "Danach" }), ...danach.teile, satz] : []));
     };
-    ["input", "change"].forEach((t) => zeit.addEventListener(t, () => zeigen()));
     const tage = TAGE.map(([wert, text]) => { const b = el("button", { className: "tag", type: "button", textContent: text, onclick: () => { f.tage = ALLE.filter((x) => (x === wert) !== f.tage.includes(x)); zeigen(); } }); b.wert = wert; return b; });
     const kurz = [["Täglich", ALLE], ["Mo–Fr", WERKTAGE], ["Sa, So", WOCHENENDE]]
       .map(([text, l]) => el("button", { className: "knopf", type: "button", textContent: text, onclick: () => { f.tage = [...l]; zeigen(); } }));
@@ -690,10 +753,11 @@ class ZeitschaltKachel extends HTMLElement {
       tage.forEach((b) => b.setAttribute("aria-pressed", f.tage.includes(b.wert)));
       bereich.classList.toggle("offen", offen); bereichKnopf.setAttribute("aria-expanded", offen); pfeil.textContent = offen ? "▲" : bis ? "ohne Ende ▼" : "▼";
       if (!offen) return;
-      const da = /^\d\d:\d\d/.test(zeit.value);
-      if (!bisSelbst && da) { const m = (minuten(zeit.value) + 60) % 1440; bis.value = `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`; }
+      const von = zeit.wert(), s = sonne(von);
+      if (!bisSelbst && von) bis.setzen(!s ? uhrText((minuten(von) + 60) % 1440) : s.art === "sunset" && s.versatz <= 60 ? "23:00" : sonnenZeit(s.art, Math.min(VERSATZ_MAX, s.versatz + 60)));
       if (!danachSelbst) danach.setzen(beginn.aktion() === "aus" || (this._markise && beginn.aktion() === "prozent") ? "an" : "aus");   // Vorgabe: das Gegenteil; Markise fährt wieder ein
-      satz.textContent = da && bis.value ? `Um ${zeit.value.slice(0, 5)} ${klein1(this._phaseText(beginn.phase()))}, um ${bis.value.slice(0, 5)}${bis.value <= zeit.value ? " am nächsten Tag" : ""} ${klein1(this._phaseText(danach.phase()))}.` : "";
+      const ende = bis.wert(), text = von && ende ? `${zeitSatz(von)} ${klein1(this._phaseText(beginn.phase()))}, ${zeitSatz(ende)}${this._lage(von, ende).nacht ? " am nächsten Tag" : ""} ${klein1(this._phaseText(danach.phase()))}.` : "";
+      satz.textContent = text && text[0].toUpperCase() + text.slice(1);
     };
     bereichBauen();
     const speichern = el("button", { className: "knopf haupt", type: "button", style: "margin-top:24px", textContent: "Speichern" });
@@ -716,25 +780,33 @@ class ZeitschaltKachel extends HTMLElement {
       }
     };
     speichern.addEventListener("click", () => {
-      if (!/^\d\d:\d\d/.test(zeit.value)) return this._melden("Bitte eine Uhrzeit wählen.");
+      const von = zeit.wert(), ende = offen ? bis.wert() : "";
+      if (!von) return this._melden("Bitte eine Uhrzeit wählen.");
       if (!f.tage.length) return this._melden("Bitte mindestens einen Wochentag wählen.");
-      if (offen && !/^\d\d:\d\d/.test(bis.value)) return this._melden("Bitte bei „Bis“ eine Uhrzeit wählen.");
-      const phasen = this._szene ? [{ z: zeit.value, a: { service: this._config.entity, service_data: { ...(this._config.daten || {}) } } }]
-        : [{ z: zeit.value, ...beginn.phase() }, ...(offen ? [{ z: bis.value, ...danach.phase() }] : [])];
+      if (offen && !ende) return this._melden("Bitte bei „Bis“ eine Uhrzeit wählen.");
+      const phasen = this._szene ? [{ z: von, a: { service: this._config.entity, service_data: { ...(this._config.daten || {}) } } }]
+        : [{ z: von, ...beginn.phase() }, ...(offen ? [{ z: ende, ...danach.phase() }] : [])];
       const timeslots = [];
+      phasen.forEach((p) => { const s = p.b && sonne(p.z); if (s) p.z = sonnenZeit(s.art, sicher(s.echt, true)); });
       for (const { z, a, b } of phasen) {
-        timeslots.push({ start: z.slice(0, 5) + ":00", actions: [a] });
+        if (sonne(z)) {
+          if (this._sonneRoh(sonne(z).art) === null) return this._melden("Home Assistant meldet gerade keinen Sonnenstand (sun.sun).");
+          if (this._jahreszeiten(z).some((m) => m < 0 || m > 1439 - (b ? LAMELLEN_NACH_MIN : 0))) return this._melden(`${SONNE[sonne(z).art].wort}${versatzText(sonne(z).versatz)} läge im Laufe des Jahres nicht mehr am selben Tag. Bitte weniger Minuten wählen.`);
+        }
+        timeslots.push({ start: z, actions: [a] });
         if (!b) continue;
         const start = plusMinuten(z, LAMELLEN_NACH_MIN);
         if (!start) return this._melden("Bitte eine Uhrzeit bis 23:57 wählen, die Lamellen folgen 2 Minuten später.");
         timeslots.push({ start, actions: [b] });
       }
       if (offen) {
-        const dauer = (minuten(bis.value) - minuten(zeit.value) + 1440) % 1440, brauchen = (p) => ABSTAND_MIN + (p.b ? LAMELLEN_NACH_MIN : 0);
-        if (!dauer) return this._melden("„Bis“ muss eine andere Uhrzeit sein als der Beginn.");
-        if (bis.value < zeit.value && f.tage.length < 7) return this._melden("Über Mitternacht geht der Zeitbereich nur mit „Täglich“.");
-        if (dauer < brauchen(phasen[0])) return this._melden(`Der Zeitbereich muss mindestens ${brauchen(phasen[0])} Minuten lang sein.`);
-        if (1440 - dauer < brauchen(phasen[1])) return this._melden(`Zwischen Ende und nächstem Beginn müssen mindestens ${brauchen(phasen[1])} Minuten liegen.`);
+        const { nacht, kurz: dauer, lang } = this._lage(phasen[0].z, phasen[1].z), spiel = sonne(von) || sonne(ende) ? SPIEL_MIN : 0;
+        const brauchen = (p) => ABSTAND_MIN + (p.b ? LAMELLEN_NACH_MIN : 0) + spiel;
+        if (von === ende) return this._melden(spiel ? "„Bis“ muss ein anderer Zeitpunkt sein als der Beginn." : "„Bis“ muss eine andere Uhrzeit sein als der Beginn.");
+        if (nacht === null) return this._melden("Die Sonnenzeiten verschieben sich im Laufe des Jahres. Das Ende läge dann manchmal vor dem Beginn, und nach dem Beginn käme kein Ende mehr. Bitte andere Zeiten wählen.");
+        if (nacht && f.tage.length < 7) return this._melden("Über Mitternacht geht der Zeitbereich nur mit „Täglich“.");
+        if (dauer < brauchen(phasen[0])) return this._melden(`Der Zeitbereich muss ${spiel ? "das ganze Jahr über " : ""}mindestens ${brauchen(phasen[0])} Minuten lang sein.`);
+        if (1440 - lang < brauchen(phasen[1])) return this._melden(`Zwischen Ende und nächstem Beginn müssen mindestens ${brauchen(phasen[1])} Minuten liegen.`);
       }
       const daten = { weekdays: f.tage.length === 7 ? ["daily"] : f.tage, repeat_type: "repeat", timeslots };
       absenden(f.id ? "edit" : "add", f.id ? { ...daten, schedule_id: f.id } : daten);
@@ -745,7 +817,7 @@ class ZeitschaltKachel extends HTMLElement {
     });
     this._innen.replaceChildren(...this._kopf(u ? "Zeitschaltuhr ändern" : "Neue Zeitschaltuhr"),
       el("div", { className: "klein", textContent: this._titel }),
-      el("div", { className: "feld", textContent: "Uhrzeit" }), zeit,
+      el("div", { className: "feld", textContent: "Zeitpunkt" }), ...zeit.teile,
       ...(this._szene ? [] : [el("div", { className: "feld", textContent: "Aktion" }), ...beginn.teile, bereich]),
       el("div", { className: "feld", textContent: "Wochentage" }), el("div", { className: "tage" }, ...tage), el("div", { className: "reihe kurz" }, ...kurz),
       ...[this._config.frage ? "Die Zeitschaltuhr startet ohne Rückfrage: " + this._titel + "." : null, this._config.hinweis].filter(Boolean).map((h) => el("div", { className: "leer klein hinweis", style: "margin:18px 0 0", textContent: h })),
@@ -753,6 +825,46 @@ class ZeitschaltKachel extends HTMLElement {
         el("button", { className: "knopf", type: "button", textContent: "Abbrechen", onclick: () => this._listeZeigen() }), weg));
     this._innen.scrollTop = 0;
     zeigen();
+  }
+  // Zeitpunkt einer Schaltzeit im Formular: Uhrzeit oder Sonnenauf-/-untergang ± Minuten; wert = Schreibweise des Schedulers, "" = keine Uhrzeit gewählt
+  _zeitwahl(start, name, geaendert) {
+    let art = "uhr", versatz = 0, warten = null, gehalten = false;
+    const uhr = el("input", { type: "time", required: true, "aria-label": name });
+    ["input", "change"].forEach((t) => uhr.addEventListener(t, geaendert));
+    const knoepfe = [["uhr", "Uhrzeit"], ["sunrise", SONNE.sunrise.knopf], ["sunset", SONNE.sunset.knopf]].map(([wert, text]) => {
+      const k = el("button", { className: "knopf", type: "button", onclick: () => { if (art !== wert) { fertig(); if (wert === "uhr" && !uhr.value) uhr.value = this._uhrzeit(sonnenZeit(art, sicher(versatz))); art = wert; zeigen(); geaendert(); } } }, wert === "uhr" ? null : el("ha-icon", { icon: SONNE[wert].icon }), text);
+      k.wert = wert; return k;
+    });
+    const stellen = (v) => { versatz = Math.min(VERSATZ_MAX, Math.max(-VERSATZ_MAX, v)); zeigen(); geaendert(); };
+    const schritt = (r) => { fertig(); stellen(r > 0 ? Math.floor(versatz / 5) * 5 + 5 : Math.ceil(versatz / 5) * 5 - 5); };
+    const taste = (text, label, r) => {                            // tippen = 5 Minuten, halten = läuft weiter
+      const k = el("button", { className: "knopf", type: "button", textContent: text, "aria-label": label, onclick: () => { if (!gehalten) schritt(r); gehalten = false; } });
+      const ende = () => clearTimeout(warten), lauf = () => { if (!k.isConnected) return; gehalten = true; schritt(r); warten = setTimeout(lauf, 130); };
+      k.addEventListener("pointerdown", () => { fertig(); ende(); gehalten = false; warten = setTimeout(lauf, HALTEN_MS); });
+      ["pointerup", "pointercancel", "pointerleave"].forEach((t) => k.addEventListener(t, ende));
+      k.addEventListener("contextmenu", (e) => e.preventDefault());
+      return k;
+    };
+    const eingabe = el("input", { type: "number", min: -VERSATZ_MAX, max: VERSATZ_MAX, step: 1, hidden: true, "aria-label": "Minuten, mit Minus für vorher" });
+    const fertig = () => { if (eingabe.hidden) return; eingabe.hidden = true; anzeige.hidden = false; const v = Math.round(Number(eingabe.value)); if (eingabe.value !== "" && !isNaN(v)) stellen(v); };
+    eingabe.addEventListener("blur", fertig);
+    eingabe.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); fertig(); } });
+    const anzeige = el("button", { className: "knopf", type: "button", onclick: () => { eingabe.value = versatz || ""; anzeige.hidden = true; eingabe.hidden = false; eingabe.focus(); eingabe.select(); } });
+    const reihe = el("div", { className: "reihe versatz" }, taste("−", "5 Minuten früher", -1), anzeige, eingabe, taste("+", "5 Minuten später", 1));
+    const heute = el("div", { className: "klein heute" });
+    const wert = () => (art !== "uhr" ? sonnenZeit(art, sicher(versatz)) : /^\d\d:\d\d/.test(uhr.value) ? uhr.value.slice(0, 5) + ":00" : "");
+    const zeigen = () => {
+      const s = art !== "uhr";
+      knoepfe.forEach((k) => { k.classList.toggle("gewaehlt", k.wert === art); k.setAttribute("aria-pressed", k.wert === art); });
+      uhr.hidden = s; reihe.hidden = heute.hidden = !s;
+      if (!s) return;
+      const jetzt = this._uhrzeit(wert());
+      anzeige.textContent = SONNE[art].knopf + versatzText(versatz); anzeige.setAttribute("aria-label", `${SONNE[art].wort}${versatzText(versatz)}, Minuten eingeben`);
+      heute.textContent = jetzt ? `Zurzeit um ${jetzt}` : "Home Assistant meldet gerade keinen Sonnenstand.";
+    };
+    const setzen = (z) => { const s = sonne(z); if (s) { art = s.art; versatz = s.versatz; } else { art = "uhr"; uhr.value = z.slice(0, 5); } zeigen(); };
+    setzen(start);
+    return { teile: [el("div", { className: "reihe zeitpunkt" }, ...knoepfe), uhr, reihe, heute], wert: () => { fertig(); return wert(); }, setzen };
   }
   // Aktion einer Schaltzeit im Formular: Knöpfe und Regler; phase = vorhandene Schaltzeit oder leer
   _wahl(phase, vorgabe, geaendert) {

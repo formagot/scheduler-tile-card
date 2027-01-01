@@ -20,6 +20,7 @@ Bedienung und den Zeitschaltuhren nur dieses Geräts. Bei Rollläden und bei Sze
 - **Melder-Sperre:** gesperrt oder aktiv, dazu die Bewegungsanzeige
 - **Zeitschaltuhren:** Uhrzeit, Aktion und Wochentage; pausieren, ändern, löschen
 - **Zeitbereich:** zum Beispiel 08:00 auf 80 %, 09:00 auf 30 %
+- **Sonnenauf- und -untergang:** mit Abstand in Minuten, zum Beispiel Sonnenuntergang +30 Min., auch im Zeitbereich
 
 Geschaltet wird im Scheduler, die Kachel ist nur die Oberfläche. Die Uhren laufen deshalb auch weiter, wenn die Kachel entfernt wird.
 
@@ -105,8 +106,13 @@ Die Kachel prüft weder Wind noch Regen. Der Schutz muss von der Markisensteueru
 - Das Symbol wählt die Kachel nach der Geräteart, bei „steckdose“ im Entitätsnamen eine Steckdose. Mit `icon` lässt es sich festlegen.
 - Lamellen werden 2 Minuten nach der Höhe gestellt, damit der Befehl die Fahrt nicht abbricht.
 - Ein Zeitbereich dauert mindestens 2 Minuten, mit Lamellen am Beginn 4. Über Mitternacht geht er nur mit „Täglich“.
+- Sonnenzeiten berechnet Home Assistant jeden Tag neu (Integration „Sonne“, `sun.sun`, mit eingestelltem Standort). Geschaltet wird auf wenige
+  Minuten genau.
+- „Aufgang“ und „Untergang“ ohne Abstand werden als +1 Minute gespeichert, −1 als −2 Minuten, weil der Scheduler sonst an manchen Tagen doppelt
+  schaltet. Mit Lamellen sind es mindestens 4 Minuten Abstand.
+- Ein Zeitbereich, dessen Ende je nach Jahreszeit vor dem Beginn läge (06:00 ein, bei Sonnenaufgang aus), wird abgelehnt.
 - War Home Assistant zur Schaltzeit aus, wird die Schaltung nicht nachgeholt.
-- Zeitpläne, die mehr enthalten (Sonnenstand, Bedingungen, Endzeit, Datumsgrenzen, „Werktag/Wochenende“, einmalige Ausführung, mehrere
+- Zeitpläne, die mehr enthalten (Bedingungen, Endzeit, Datumsgrenzen, „Werktag/Wochenende“, einmalige Ausführung, mehrere
   Aktionen oder mehr als zwei Schaltzeiten), werden angezeigt, lassen sich aber nur in der
   [Scheduler card](https://github.com/nielsfaber/scheduler-card) ändern.
 
