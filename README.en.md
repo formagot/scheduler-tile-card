@@ -1,11 +1,11 @@
-# Zeitschalt-Kachel (timer tile) for Home Assistant
+# scheduler-tile-card: timers right at the device for Home Assistant
 
 [Deutsch](README.md) | **English**
 
 A dashboard card that keeps the timers right at the device: a short tap switches, a long press opens a pop-up with the controls and only the timers
 of this device. For covers, and for scene buttons with a confirmation, a short tap already opens the pop-up.
 
-> **Private project, without support and without warranty.** The user interface is available in German and English.
+> **Hobby project, without support and without warranty.** Independent, not part of Scheduler component or Scheduler card. The user interface is available in German and English.
 
 | Tiles | Pop-up | Time range | Overview |
 |---|---|---|---|
@@ -19,7 +19,7 @@ of this device. For covers, and for scene buttons with a confirmation, a short t
 - **Motion sensor blocking:** blocked or active, plus a motion indicator
 - **Timers:** time, action and weekdays; pause, edit, delete
 - **Time range:** for example 08:00 to 80%, 09:00 to 30% (not for scene buttons)
-- **Overview:** a second card, `custom:zeitschalt-uebersicht`, lists all timers, including those whose tile has been deleted
+- **Overview:** a second card, `custom:scheduler-tile-overview`, lists all timers, including those whose tile has been deleted
 - **Sunrise and sunset:** with an offset in minutes, 240 at most, for example sunset +30 min, also in a time range
 
 The Scheduler does the switching, the card is only the user interface. The timers therefore keep running when the card is removed.
@@ -29,12 +29,29 @@ The Scheduler does the switching, the card is only the user interface. The timer
 - [Scheduler component](https://github.com/nielsfaber/scheduler-component), installed and set up
 - tested with Home Assistant 2026.12 and Scheduler 3.3.9
 
+## Installation with HACS
+
+1. In HACS, open **Custom repositories** from the three-dot menu at the top right.
+2. Enter `https://github.com/formagot/scheduler-tile-card` as the repository and **Dashboard** as the type, then add it.
+3. Search HACS for “Scheduler Tile Card” and download it. HACS adds the resource itself.
+4. Reload the browser or app and add a card of the type `custom:scheduler-tile-card`.
+
+If you manage your resources in YAML, add the resource yourself:
+
+```yaml
+lovelace:
+  resource_mode: yaml
+  resources:
+    - url: /hacsfiles/scheduler-tile-card/scheduler-tile-card.js
+      type: module
+```
+
 ## Manual installation
 
-1. Copy `zeitschalt-kachel.js` to `config/www/zeitschalt-kachel/`. If the folder `www` had to be created, restart Home Assistant once.
-2. Go to **Settings > Dashboards**, open **Resources** from the menu at the top right and add `/local/zeitschalt-kachel/zeitschalt-kachel.js?v=1` as a
-   **JavaScript module**.
-3. Reload the browser or app and add a card of the type `custom:zeitschalt-kachel`.
+1. Copy `scheduler-tile-card.js` to `config/www/scheduler-tile-card/`. If the folder `www` had to be created, restart Home Assistant once.
+2. Go to **Settings > Dashboards**, open **Resources** from the menu at the top right and add `/local/scheduler-tile-card/scheduler-tile-card.js?v=1` as a
+   **JavaScript module**. If your resources are in YAML, add it as shown above, with this address.
+3. Reload the browser or app and add a card of the type `custom:scheduler-tile-card`.
 
 For a new version, replace the file and increase the number after `?v=`, otherwise the browser keeps showing the old one. Your version is shown at the
 top of the file (`VERSION`) and in the browser console. See [Changes](#changes) for what is new.
@@ -44,7 +61,7 @@ Both cards are listed in the card picker. The card editor only shows the most im
 ## Examples
 
 ```yaml
-type: custom:zeitschalt-kachel
+type: custom:scheduler-tile-card
 entity: light.living_room
 name: Living room
 ```
@@ -53,7 +70,7 @@ Overview of all timers. `ohne_dashboards` (“without dashboards”) is optional
 The default dashboard is called `lovelace` here.
 
 ```yaml
-type: custom:zeitschalt-uebersicht
+type: custom:scheduler-tile-overview
 ohne_dashboards:
   - test-dashboard
 ```
@@ -61,7 +78,7 @@ ohne_dashboards:
 Light group that does not report a state itself:
 
 ```yaml
-type: custom:zeitschalt-kachel
+type: custom:scheduler-tile-card
 entity: light.hall_group
 name: Hall
 status:
@@ -72,7 +89,7 @@ status:
 Scene button with a confirmation:
 
 ```yaml
-type: custom:zeitschalt-kachel
+type: custom:scheduler-tile-card
 entity: script.good_night
 name: Good night
 icon: mdi:bed
@@ -91,7 +108,7 @@ Most option names are German, whatever the language.
 | `name`, `icon` | shown on the tile |
 | `titel` | different title in the pop-up |
 | `status` | list of devices the state is read from; `entity` is what gets switched |
-| `kompakt: true` | lights and switches: smaller layout, the next switching time is shown next to the state |
+| `kompakt: true` | lights and switches: smaller layout, the next switching time is shown next to the state. Has no effect together with `bewegung` |
 | `position: false` | cover without a height slider |
 | `zustand: false` | cover without a state |
 | `art: markise` | only for awnings that are **retracted** at position 100 and on “open”, see the warning below |
@@ -145,12 +162,13 @@ The card checks neither wind nor rain. Protection has to come from the awning co
   created elsewhere. **Please check before deleting** whether they are still needed.
 - **With a tile:** the device has a timer tile.
 - **Other schedules:** a Scheduler card shows at least one of the devices. `include`, `exclude` and `customize` are taken into account, `tags` are not.
+  The Scheduler card itself shows a schedule with several devices only if all of them match.
   These can only be paused here. A Scheduler card without `include` and without `exclude` shows everything, so nothing is listed under “Without a tile”.
 - Tiles that are only generated by another card, for example through templates or automatic lists, are not detected.
 
 ## Changes
 
-- **1.8.0:** user interface and instructions also in English
+- **1.8.0:** user interface and instructions also in English; first public version, new name `scheduler-tile-card`
 - **1.7.1:** overview respects wildcards and exclusions of the Scheduler card; scene buttons also work when the entity ID of the script was changed;
   cover timers only offer what the cover supports; times always in the time zone of Home Assistant; Fahrenheit
 - **1.7.0:** overview of all timers, names in the Scheduler

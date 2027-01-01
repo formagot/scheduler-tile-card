@@ -1,11 +1,14 @@
-# Zeitschalt-Kachel für Home Assistant
+# scheduler-tile-card: Zeitschalt-Kachel für Home Assistant
 
 **Deutsch** | [English](README.en.md)
+
+*English: A dashboard card for Home Assistant that keeps the timers right at the device. Tap to switch, long press for controls and timers. The user
+interface and the [instructions](README.en.md) are available in English.*
 
 Eine Dashboard-Kachel, bei der die Zeitschaltuhren direkt am Gerät hängen: kurz tippen schaltet, lange drücken öffnet ein Pop-up mit
 Bedienung und den Zeitschaltuhren nur dieses Geräts. Bei Rollläden und bei Szenenknöpfen mit Rückfrage öffnet schon kurzes Tippen das Pop-up.
 
-> **Privates Projekt, ohne Support und ohne Gewähr.** Die Oberfläche gibt es auf Deutsch und Englisch.
+> **Hobbyprojekt, ohne Support und ohne Gewähr.** Eigenständig, nicht Teil von Scheduler component oder Scheduler card. Die Oberfläche gibt es auf Deutsch und Englisch.
 
 | Kacheln | Pop-up | Zeitbereich | Übersicht |
 |---|---|---|---|
@@ -19,7 +22,7 @@ Bedienung und den Zeitschaltuhren nur dieses Geräts. Bei Rollläden und bei Sze
 - **Melder-Sperre:** gesperrt oder aktiv, dazu die Bewegungsanzeige
 - **Zeitschaltuhren:** Uhrzeit, Aktion und Wochentage; pausieren, ändern, löschen
 - **Zeitbereich:** zum Beispiel 08:00 auf 80 %, 09:00 auf 30 % (nicht bei Szenenknöpfen)
-- **Übersicht:** zweite Karte `custom:zeitschalt-uebersicht` mit allen Zeitschaltuhren; findet auch solche, deren Kachel gelöscht wurde
+- **Übersicht:** zweite Karte `custom:scheduler-tile-overview` mit allen Zeitschaltuhren; findet auch solche, deren Kachel gelöscht wurde
 - **Sonnenauf- und -untergang:** mit Abstand in Minuten, höchstens 240, zum Beispiel Sonnenuntergang +30 Min., auch im Zeitbereich
 
 Geschaltet wird im Scheduler, die Kachel ist nur die Oberfläche. Die Uhren laufen deshalb auch weiter, wenn die Kachel entfernt wird.
@@ -29,12 +32,29 @@ Geschaltet wird im Scheduler, die Kachel ist nur die Oberfläche. Die Uhren lauf
 - [Scheduler component](https://github.com/nielsfaber/scheduler-component), installiert und eingerichtet
 - geprüft mit Home Assistant 2026.12 und Scheduler 3.3.9
 
+## Einbauen mit HACS
+
+1. In HACS oben rechts über die drei Punkte **Benutzerdefinierte Repositories** öffnen.
+2. Als Repository `https://github.com/formagot/scheduler-tile-card` und als Typ **Dashboard** eintragen und hinzufügen.
+3. In HACS nach „Scheduler Tile Card“ suchen und herunterladen. HACS trägt die Ressource selbst ein.
+4. Browser oder App neu laden und eine Karte vom Typ `custom:scheduler-tile-card` anlegen.
+
+Wer seine Ressourcen in YAML verwaltet, trägt sie selbst ein:
+
+```yaml
+lovelace:
+  resource_mode: yaml
+  resources:
+    - url: /hacsfiles/scheduler-tile-card/scheduler-tile-card.js
+      type: module
+```
+
 ## Einbauen von Hand
 
-1. `zeitschalt-kachel.js` nach `config/www/zeitschalt-kachel/` kopieren. Wurde der Ordner `www` dabei neu angelegt, Home Assistant einmal neu starten.
-2. Unter **Einstellungen > Dashboards** über das Menü oben rechts **Ressourcen** öffnen und `/local/zeitschalt-kachel/zeitschalt-kachel.js?v=1` als
-   **JavaScript-Modul** hinzufügen.
-3. Browser oder App neu laden und eine Karte vom Typ `custom:zeitschalt-kachel` anlegen.
+1. `scheduler-tile-card.js` nach `config/www/scheduler-tile-card/` kopieren. Wurde der Ordner `www` dabei neu angelegt, Home Assistant einmal neu starten.
+2. Unter **Einstellungen > Dashboards** über das Menü oben rechts **Ressourcen** öffnen und `/local/scheduler-tile-card/scheduler-tile-card.js?v=1` als
+   **JavaScript-Modul** hinzufügen. Bei Ressourcen in YAML stattdessen wie oben eintragen, mit dieser Adresse.
+3. Browser oder App neu laden und eine Karte vom Typ `custom:scheduler-tile-card` anlegen.
 
 Bei einer neuen Fassung die Datei ersetzen und die Zahl hinter `?v=` erhöhen, sonst zeigt der Browser weiter die alte. Die eigene
 Fassung steht oben in der Datei (`VERSION`) und in der Browser-Konsole. Was sich geändert hat, steht unter [Änderungen](#änderungen).
@@ -44,7 +64,7 @@ Beide Karten stehen in der Kartenauswahl. Der Karteneditor zeigt nur die wichtig
 ## Beispiele
 
 ```yaml
-type: custom:zeitschalt-kachel
+type: custom:scheduler-tile-card
 entity: light.wohnzimmer
 name: Wohnzimmer
 ```
@@ -53,7 +73,7 @@ name: Wohnzimmer
 Das Standard-Dashboard heißt hier `lovelace`.
 
 ```yaml
-type: custom:zeitschalt-uebersicht
+type: custom:scheduler-tile-overview
 ohne_dashboards:
   - test-dashboard
 ```
@@ -61,7 +81,7 @@ ohne_dashboards:
 Lichtgruppe, die selbst keinen Zustand meldet:
 
 ```yaml
-type: custom:zeitschalt-kachel
+type: custom:scheduler-tile-card
 entity: light.flur_gruppe
 name: Flur
 status:
@@ -72,7 +92,7 @@ status:
 Szenenknopf mit Rückfrage:
 
 ```yaml
-type: custom:zeitschalt-kachel
+type: custom:scheduler-tile-card
 entity: script.gute_nacht
 name: Gute Nacht
 icon: mdi:bed
@@ -89,7 +109,7 @@ frage: Gute-Nacht-Szene jetzt starten?
 | `name`, `icon` | Anzeige auf der Kachel |
 | `titel` | andere Überschrift im Pop-up |
 | `status` | Liste von Geräten, aus denen der Zustand gelesen wird; geschaltet wird `entity` |
-| `kompakt: true` | Licht und Schalter: kleinere Darstellung, die nächste Schaltzeit steht neben dem Zustand |
+| `kompakt: true` | Licht und Schalter: kleinere Darstellung, die nächste Schaltzeit steht neben dem Zustand. Wirkt nicht zusammen mit `bewegung` |
 | `position: false` | Rollladen ohne Höhenregler |
 | `zustand: false` | Rollladen ohne Zustandsanzeige |
 | `art: markise` | nur für Markisen, die bei Position 100 und „Öffnen“ **eingefahren** sind, siehe Warnung unten |
@@ -115,7 +135,7 @@ Die Kachel prüft weder Wind noch Regen. Der Schutz muss von der Markisensteueru
 - Steht auf einer Licht- oder Schalterkachel „Zustand unbekannt“, schaltet kurzes Tippen immer ein. Ausschalten geht im Pop-up, oder mit
   `status` die einzelnen Geräte angeben, dann stimmt auch die Anzeige.
 - ▲ ■ ▼ sind gesperrt, wenn das Gerät die Funktion in Home Assistant nicht meldet.
-- Symbol: erst `icon`, dann das in Home Assistant gesetzte, sonst nach der Geräteart (bei „steckdose“ im Entitätsnamen eine Steckdose).
+- Symbol: erst `icon`, dann das in Home Assistant gesetzte, sonst nach der Geräteart (bei „steckdose“ in der Entitäts-ID eine Steckdose).
 - Lamellen werden 2 Minuten nach der Höhe gestellt, damit der Befehl die Fahrt nicht abbricht.
 - Ein Zeitbereich dauert mindestens 2 Minuten, mit Lamellen am Beginn 4. Mit einer Sonnenzeit sind es 5 und 7 Minuten. Dieselbe Pause gilt zwischen
   Ende und nächstem Beginn. Über Mitternacht geht er nur mit „Täglich“.
@@ -141,17 +161,18 @@ Die Kachel prüft weder Wind noch Regen. Der Schutz muss von der Markisensteueru
 
 ## Übersicht: was unter „Ohne Kachel“ steht
 
-- **Ohne Kachel:** Zu dieser Uhr wurde auf keinem lesbaren Dashboard eine Zeitschalt-Kachel und keine passende Scheduler-Karte gefunden. Das können
+- **Ohne Kachel:** Zu dieser Uhr wurde auf keinem lesbaren Dashboard eine Kachel dieses Projekts und keine passende Scheduler-Karte gefunden. Das können
   auch Zeitpläne sein, die woanders angelegt wurden. **Vor dem Löschen bitte prüfen**, ob sie noch gebraucht werden.
-- **Mit Kachel:** Das Gerät hat eine Zeitschalt-Kachel.
+- **Mit Kachel:** Das Gerät hat eine Kachel dieses Projekts.
 - **Andere Zeitpläne:** Eine Scheduler-Karte zeigt mindestens eines der Geräte. `include`, `exclude` und `customize` werden beachtet, `tags` nicht.
+  Die Scheduler-Karte selbst zeigt einen Zeitplan mit mehreren Geräten nur, wenn alle passen.
   Diese lassen sich hier nur pausieren.
   Eine Scheduler-Karte ohne `include` und ohne `exclude` zeigt alles, dann steht nichts unter „Ohne Kachel“.
 - Nicht erkannt werden Kacheln, die erst eine andere Karte erzeugt, zum Beispiel über Vorlagen oder automatische Listen.
 
 ## Änderungen
 
-- **1.8.0:** Oberfläche und Anleitung auch auf Englisch
+- **1.8.0:** Oberfläche und Anleitung auch auf Englisch; erste öffentliche Fassung, neuer Name `scheduler-tile-card`
 - **1.7.1:** Übersicht beachtet Platzhalter und Ausnahmen der Scheduler-Karte; Szenenknopf geht auch bei geänderter Entitäts-ID des Skripts;
   Rollladen bietet in der Zeitschaltuhr nur an, was er kann; Zeiten immer in der Zeitzone von Home Assistant; Fahrenheit
 - **1.7.0:** Übersicht aller Zeitschaltuhren, Namen im Scheduler
