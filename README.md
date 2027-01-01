@@ -20,6 +20,7 @@ Bedienung und den Zeitschaltuhren nur dieses Geräts. Bei Rollläden und bei Sze
 - **Melder-Sperre:** gesperrt oder aktiv, dazu die Bewegungsanzeige
 - **Zeitschaltuhren:** Uhrzeit, Aktion und Wochentage; pausieren, ändern, löschen
 - **Zeitbereich:** zum Beispiel 08:00 auf 80 %, 09:00 auf 30 %
+- **Übersicht:** zweite Karte `custom:zeitschalt-uebersicht` mit allen Zeitschaltuhren; findet auch solche, deren Kachel gelöscht wurde
 - **Sonnenauf- und -untergang:** mit Abstand in Minuten, zum Beispiel Sonnenuntergang +30 Min., auch im Zeitbereich
 
 Geschaltet wird im Scheduler, die Kachel ist nur die Oberfläche. Die Uhren laufen deshalb auch weiter, wenn die Kachel entfernt wird.
@@ -44,6 +45,14 @@ Bei einer neuen Fassung die Datei ersetzen und die Zahl hinter `?v=` erhöhen, s
 type: custom:zeitschalt-kachel
 entity: light.wohnzimmer
 name: Wohnzimmer
+```
+
+Übersicht aller Zeitschaltuhren. `ohne_dashboards` ist freiwillig: Kacheln auf diesen Dashboards zählen nicht, zum Beispiel auf einem Test-Dashboard.
+
+```yaml
+type: custom:zeitschalt-uebersicht
+ohne_dashboards:
+  - test-dashboard
 ```
 
 Lichtgruppe, die selbst keinen Zustand meldet:
@@ -111,6 +120,8 @@ Die Kachel prüft weder Wind noch Regen. Der Schutz muss von der Markisensteueru
 - „Aufgang“ und „Untergang“ ohne Abstand werden als +1 Minute gespeichert, −1 als −2 Minuten, weil der Scheduler sonst an manchen Tagen doppelt
   schaltet. Mit Lamellen sind es mindestens 4 Minuten Abstand.
 - Ein Zeitbereich, dessen Ende je nach Jahreszeit vor dem Beginn läge (06:00 ein, bei Sonnenaufgang aus), wird abgelehnt.
+- Neue Zeitschaltuhren heißen im Scheduler wie das Gerät, zum Beispiel „Flur · Uhr 1“. Eine bestehende Uhr bitte nicht umbenennen: Scheduler 3.3.9
+  schaltet sie danach erst nach einem Neustart von Home Assistant wieder.
 - War Home Assistant zur Schaltzeit aus, wird die Schaltung nicht nachgeholt.
 - Zeitpläne, die mehr enthalten (Bedingungen, Endzeit, Datumsgrenzen, „Werktag/Wochenende“, einmalige Ausführung, mehrere
   Aktionen oder mehr als zwei Schaltzeiten), werden angezeigt, lassen sich aber nur in der

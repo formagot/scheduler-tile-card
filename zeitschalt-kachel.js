@@ -6,6 +6,7 @@
  * Sonnenzeiten: Zeitpunkt = Uhrzeit, Sonnenaufgang oder Sonnenuntergang ± Minuten; ausgerechnet wird jeden Tag im Scheduler aus sun.sun.
  * Gespeichert und geschaltet wird im Scheduler (nielsfaber/scheduler-component); diese Datei ist nur die Oberfläche.
  * Ohne diese Kachel laufen die Uhren weiter und sind in der Scheduler-Karte änderbar.
+ * Zweite Karte in dieser Datei: custom:zeitschalt-uebersicht zeigt alle Uhren und findet solche, deren Kachel gelöscht wurde.
  *
  * type: custom:zeitschalt-kachel
  * entity: light.…  | switch.… | input_boolean.… | script.… | cover.…  (Position 100 = offen; Markisen siehe art)
@@ -25,7 +26,7 @@
  * bewegung: binary_sensor.…  optional: Bewegungsanzeige einer Melder-Sperre
  * erfassung: false optional: Die Sperre schaltet die ganze Bewegungserkennung ab → bei Sperre „Bewegung nicht erfasst“ anzeigen
  */
-const VERSION = "1.6.0";
+const VERSION = "1.7.0";
 const TAGE = [["mon", "Mo"], ["tue", "Di"], ["wed", "Mi"], ["thu", "Do"], ["fri", "Fr"], ["sat", "Sa"], ["sun", "So"]];
 const ALLE = TAGE.map((t) => t[0]), WERKTAGE = ALLE.slice(0, 5), WOCHENENDE = ALLE.slice(5);
 const BEREICHE = ["light", "switch", "input_boolean", "cover", "script"];
@@ -40,6 +41,7 @@ const TEXTE = {
 const zuProzent = (b) => Math.max(1, Math.round(b / 2.55));
 const zuHelligkeit = (p) => Math.max(1, Math.round(p * 2.55));       // wie die Scheduler-Karte (0–255)
 const gleicheDaten = (a, b) => { const t = (d) => JSON.stringify(Object.entries(d || {}).sort((x, y) => (x[0] < y[0] ? -1 : 1))); return t(a) === t(b); };
+const gehoertZu = (a, id, daten) => (id.startsWith("script.") ? (a.service === id && gleicheDaten(a.service_data, daten)) || (!daten && [].concat(a.entity_id || []).includes(id)) : [].concat(a.entity_id || []).includes(id));
 const gleich = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
 
 function tageListe(w) {
@@ -214,6 +216,12 @@ input[type=time]::-webkit-date-and-time-value{text-align:center;margin:0}
 .meldung{margin:12px 0;padding:11px 14px;border-radius:12px;background:color-mix(in srgb,var(--error-color,#c0262d) 15%,transparent)}
 .leer{padding:14px;border:1px dashed var(--zk-rand);border-radius:14px;margin-bottom:10px}[hidden]{display:none!important}`;
 
+const STIL_UEBERSICHT = `
+:host{height:auto;font-size:16px;color:var(--primary-text-color,#1c1f23)}.liste{background:var(--ha-card-background,var(--card-background-color,#fff));border:var(--ha-card-border-width,1px) solid var(--ha-card-border-color,var(--zk-rand));border-radius:var(--ha-card-border-radius,12px);padding:16px 14px 6px}
+.titel{display:flex;justify-content:space-between;align-items:baseline;font-size:18px;font-weight:600;margin-bottom:12px}.titel .klein{font-size:16px;font-weight:400}
+.zeile .auf{gap:10px;padding:10px 0 10px 12px}.zeile .auf>div{min-width:0;flex:1;font-size:15px;line-height:1.35}.zeile strong{font-size:18px;min-width:50px}.viele strong{font-size:14px}
+.geraet{font-weight:600;overflow-wrap:anywhere}.zeile .schalter{width:58px}.tonne{flex:none;width:44px;height:54px;padding:0;background:none;color:var(--zk-grau)}.fehlt{color:var(--error-color,#c0262d)}.reihe.frage{margin:0 0 14px}`;
+
 function el(tag, eig = {}, ...kinder) {                             // Texte immer als Text, nie als HTML
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(eig)) {
@@ -352,13 +360,18 @@ class ZeitschaltKachel extends HTMLElement {
 
   /* ---------- Zeitpläne dieses Geräts ---------- */
   _uhren() {
-    const id = this._config.entity, daten = this._config.daten;
-    const meine = this._szene ? (a) => (a.service === id && gleicheDaten(a.service_data, daten)) || (!daten && [].concat(a.entity_id || []).includes(id))
-      : (a) => [].concat(a.entity_id || []).includes(id);
+    const meine = (a) => gehoertZu(a, this._config.entity, this._config.daten);
     const start = (s) => this._uhrzeit(s.timeslots[0].start) || "99";
     return ((this._speicher && this._speicher.liste) || [])
       .filter((s) => s.timeslots.some((t) => t.actions.some(meine)))
       .sort((a, b) => start(a).localeCompare(start(b)));
+  }
+  // Name im Scheduler, damit man die Uhr dort wiederfindet. Nur beim Anlegen und ohne Uhrzeit: Ändert man den Namen einer bestehenden Uhr,
+  // entfernt Scheduler 3.3.9 ihre Entität und legt sie erst beim nächsten Neustart wieder an, bis dahin schaltet sie nicht
+  _neuerName() {
+    const basis = (this._szene && this._config.titel) || (this._st && this._st.attributes.friendly_name) || this._name, da = ((this._speicher && this._speicher.liste) || []).map((s) => s.name);
+    let n = 1; while (da.includes(`${basis} · Uhr ${n}`)) n++;
+    return `${basis} · Uhr ${n}`;
   }
   /* ---------- Sonnenzeiten ---------- */
   _sonneRoh(art) {                                                 // nächster Auf- oder Untergang als Minute des Tages, null = Home Assistant meldet keinen
@@ -809,7 +822,7 @@ class ZeitschaltKachel extends HTMLElement {
         if (1440 - lang < brauchen(phasen[1])) return this._melden(`Zwischen Ende und nächstem Beginn müssen mindestens ${brauchen(phasen[1])} Minuten liegen.`);
       }
       const daten = { weekdays: f.tage.length === 7 ? ["daily"] : f.tage, repeat_type: "repeat", timeslots };
-      absenden(f.id ? "edit" : "add", f.id ? { ...daten, schedule_id: f.id } : daten);
+      absenden(f.id ? "edit" : "add", f.id ? { ...daten, schedule_id: f.id } : { ...daten, name: this._neuerName() });
     });
     if (weg) weg.addEventListener("click", () => {
       if (!weg.classList.contains("sicher")) { weg.classList.add("sicher"); weg.textContent = "Wirklich löschen?"; return; }
@@ -898,9 +911,154 @@ class ZeitschaltKachel extends HTMLElement {
   }
 }
 
+/* ---------- Übersicht: alle Zeitschaltuhren, auch solche, deren Kachel gelöscht wurde ----------
+ * type: custom:zeitschalt-uebersicht
+ * ohne_dashboards: [ … ]   optional: Adressen von Dashboards, deren Kacheln nicht zählen (z. B. ein Test-Dashboard)
+ */
+class ZeitschaltUebersicht extends HTMLElement {
+  constructor() { super(); this.attachShadow({ mode: "open" }); this._neu = () => { if (this._karten && this._karten.fehler) this._suchen(); this._zeigen(); }; }
+  setConfig(config) { this._config = config || {}; this._karten = null; if (this._hass) this._suchen(); }
+  static getStubConfig() { return {}; }
+  getCardSize() { return 8; }
+  getGridOptions() { return { columns: 12, rows: "auto", min_columns: 6 }; }
+  set hass(hass) {
+    const alt = this._hass;
+    this._hass = hass;
+    if (!this._liste) {
+      this._liste = el("div", { className: "liste" });
+      this.shadowRoot.append(el("style", { textContent: STIL + STIL_UEBERSICHT }), this._liste);
+    }
+    this._anmelden();
+    if (!alt || alt.states["sun.sun"] !== hass.states["sun.sun"] || this._tot() !== this._totStand) this._zeigen();
+  }
+  _tot() { return ((this._speicher && this._speicher.liste) || []).filter((u) => !this._hass.states[u.entity_id]).map((u) => u.schedule_id).join(); }   // Uhr ohne Entität: im Scheduler umbenannt, schaltet erst nach einem Neustart wieder
+  connectedCallback() { if (this._hass) this._anmelden(); }
+  disconnectedCallback() { this._loeschen = null; this._meldung = ""; if (this._speicher) { this._speicher.hoerer.delete(this._neu); this._speicher = null; } }
+  _anmelden() {
+    if (!this.isConnected) return;
+    const s = Speicher.fuer(this._hass);
+    if (s === this._speicher) return;
+    if (this._speicher) this._speicher.hoerer.delete(this._neu);
+    this._speicher = s; s.hoerer.add(this._neu);
+    this._suchen(); this._zeigen();                                // bei jedem Öffnen der Seite neu, die Dashboards können sich geändert haben
+  }
+  // Auf welchen Dashboards steht für welches Gerät eine Kachel? Scheduler-Karten zählen getrennt.
+  async _suchen() {
+    const lauf = this._lauf = (this._lauf || 0) + 1, senden = (m) => this._hass.connection.sendMessagePromise(m);
+    const k = { kacheln: [], andere: [], unlesbar: [], fehler: null };
+    try {
+      const ohne = this._config.ohne_dashboards || [], alle = [{ url_path: null, title: "Standard" }, ...await senden({ type: "lovelace/dashboards/list" })];
+      await Promise.all(alle.filter((d) => !ohne.includes(d.url_path)).map(async (d) => {
+        try { this._sammeln(await senden({ type: "lovelace/config", url_path: d.url_path, force: false }), k); }
+        catch (e) { if (!e || typeof e.code !== "string") throw e;       // Verbindung weg: nichts behaupten, später neu suchen
+          if (e.code !== "config_not_found") k.unlesbar.push(d.title || d.url_path); }                  // nicht gefunden = automatisch erzeugtes Dashboard ohne eigene Karten
+      }));
+    } catch (e) { k.fehler = fehlerText(e); }
+    if (lauf !== this._lauf) return;
+    this._karten = k; this._zeigen();
+  }
+  _sammeln(o, k) {
+    if (!o || typeof o !== "object") return;
+    if (o.type === "custom:zeitschalt-kachel" && o.entity) k.kacheln.push(o);
+    if (o.type === "custom:scheduler-card") k.andere.push(...[].concat(o.include || []));
+    Object.values(o).forEach((v) => this._sammeln(v, k));
+  }
+  _einordnen(u) {
+    const aktionen = u.timeslots.flatMap((t) => t.actions), ziele = [...new Set(aktionen.flatMap((a) => (a.entity_id ? [].concat(a.entity_id) : [a.service])))];
+    const kachel = this._karten.kacheln.find((k) => aktionen.some((a) => gehoertZu(a, k.entity, k.daten)));
+    const fehlt = ziele.filter((z) => (aktionen.some((a) => [].concat(a.entity_id || []).includes(z)) || z.startsWith("script.")) && !this._hass.states[z]);
+    const andere = ziele.some((z) => this._karten.andere.some((x) => x === z || x === z.split(".")[0]));
+    return { u, ziele, kachel, fehlt, gruppe: this._karten.fehler ? "offen" : kachel ? "mit" : andere ? "andere" : "ohne" };
+  }
+  _angaben({ u, ziele, kachel, gruppe }) {                         // Name, Uhrzeiten und Aktion einer Uhr, möglichst mit den Worten der Kachel
+    const a = u.timeslots[0].actions[0], id = ziele[0], st = this._hass.states[id], h = new ZeitschaltKachel();
+    h._hass = this._hass;
+    let phasen = null, texte;
+    if (gruppe !== "andere" && ziele.length === 1 && BEREICHE.includes(id.split(".")[0])) {
+      h._gebaut = true; h._aktualisieren = () => {};               // nur zum Rechnen, wird nie angezeigt
+      h._config = kachel || { entity: id, ...(a.service === id ? { daten: a.service_data } : {}) };
+      h._cover = id.startsWith("cover."); h._szene = id.startsWith("script.");
+      phasen = h._phasen(u);
+    }
+    const zeit = (z) => h._uhrzeit(z) || "–";
+    let zeiten = (phasen ? phasen.map((p) => p.start) : u.timeslots.map((t) => t.start)).map(zeit);
+    if (phasen) {
+      texte = h._aktionTexte(u);
+      const werte = h._szene && !kachel ? Object.values(a.service_data || {}).filter((v) => typeof v !== "object") : [];
+      if (werte.length) texte.push(werte.join(", "));               // ohne Kachel fehlt deren Name: „haus, aus“ zeigt, welcher Knopf es war
+    } else {
+      const wort = { brightness: (v) => `auf ${zuProzent(v)} %`, position: (v) => `Position ${v} %`, tilt_position: (v) => `Lamellen ${v} %`, temperature: (v) => `${v} °C` };
+      const tun = ({ actions }) => actions.length > 1 ? `${eins(actions[0])} + ${actions.length - 1} weitere` : eins(actions[0]);
+      const eins = (x) => { const w = Object.entries(x.service_data || {}), d = x.service.split(".")[1]; return w.length ? w.map(([n, v]) => (typeof v === "object" ? "…" : wort[n] ? wort[n](v) : v)).join(", ") : { turn_on: "Einschalten", turn_off: "Ausschalten", open_cover: "Öffnen", close_cover: "Schließen" }[d] || (x.service.startsWith("script.") ? "Starten" : d); };
+      texte = zeiten.length === 1 ? [tun(u.timeslots[0])] : u.timeslots.map((t, i) => `${zeiten[i]}: ${tun(t)}`);
+      if (zeiten.length > 2) zeiten = [zeiten.length + " Zeiten"];
+    }
+    const geraet = (kachel && h._szene && kachel.titel) || (st && st.attributes.friendly_name) || (kachel && kachel.name) || id;
+    return { name: gruppe === "andere" && u.name ? u.name : ziele.length > 1 ? `${geraet} und ${ziele.length - 1} weitere` : geraet, zeiten, texte, sonne: h._sonnenZeilen(phasen || (u.timeslots.length === 1 ? u.timeslots : [])) };
+  }
+  _zeigen() {
+    if (!this._liste || !this._speicher) return;
+    const s = this._speicher, k = this._karten, teile = [];
+    const fertig = s.liste && k, zeilen = fertig ? s.liste.map((u) => this._einordnen(u)).map((e) => ({ ...e, ...this._angaben(e) })) : [];
+    zeilen.sort((a, b) => a.name.localeCompare(b.name, "de") || a.zeiten[0].localeCompare(b.zeiten[0]));
+    const stand = JSON.stringify([s.fehler, !!s.liste, k, this._loeschen, this._meldung, this._tot(), zeilen.map((z) => [z.u, z.gruppe, z.name, z.zeiten, z.texte, z.fehlt])]);
+    if (stand === this._stand) return;                             // nichts Neues → Zeilen nicht unter dem Finger austauschen
+    this._stand = stand; this._totStand = this._tot();
+    teile.push(el("div", { className: "titel" }, el("span", { textContent: "Alle Zeitschaltuhren" }), el("span", { className: "klein", textContent: fertig ? String(zeilen.length) : "" })));
+    if (this._meldung) teile.push(el("div", { className: "meldung", role: "alert", textContent: this._meldung }));
+    if (s.fehler) teile.push(el("div", { className: "meldung", textContent: "Zeitschaltuhren nicht erreichbar: " + s.fehler }));
+    else if (!fertig) teile.push(el("div", { className: "leer klein", textContent: "Wird geladen …" }));
+    if (fertig) {
+      if (k.fehler) teile.push(el("div", { className: "meldung", textContent: "Die Dashboards lassen sich nicht lesen. Ob eine Kachel fehlt, ist deshalb unbekannt. " + k.fehler }));
+      if (k.unlesbar.length) teile.push(el("div", { className: "meldung", textContent: `Nicht lesbar: ${k.unlesbar.join(", ")}. Eine Uhr unter „Ohne Kachel“ kann dort noch eine Kachel haben.` }));
+      if (!k.fehler && !zeilen.some((z) => z.gruppe === "ohne")) teile.push(el("div", { className: "leer klein", textContent: "Keine Zeitschaltuhr ohne Kachel gefunden." }));
+      for (const [gruppe, titel] of [["ohne", "⚠ Ohne Kachel"], ["mit", "Mit Kachel"], ["andere", "Andere Zeitpläne"], ["offen", "Zeitschaltuhren"]]) {
+        const l = zeilen.filter((z) => z.gruppe === gruppe);
+        if (l.length) teile.push(el("h3", { textContent: titel }), ...l.map((z) => this._zeile(z)));
+      }
+    }
+    this._liste.replaceChildren(...teile);
+  }
+  _zeile({ u, gruppe, fehlt, name, zeiten, texte, sonne: sonnenZeilen }) {
+    const an = el("button", { className: "schalter", type: "button", role: "switch", "aria-checked": String(!!u.enabled), "aria-label": `${name}, ${zeiten.join(" bis ")} aktiv` }, el("i"));
+    an.addEventListener("click", async () => {
+      an.disabled = true;
+      try { await this._hass.callService("switch", u.enabled ? "turn_off" : "turn_on", { entity_id: u.entity_id }); this._melden(""); } catch (e) { this._melden("Nicht geschaltet: " + fehlerText(e)); }
+      an.disabled = false; if (this._speicher) this._speicher.spaeter();
+    });
+    const tot = !this._hass.states[u.entity_id]; an.disabled = tot;
+    const darf = gruppe === "ohne" || gruppe === "mit";             // andere Zeitpläne (Lüftung, Garten …) werden in ihrer Scheduler-Karte gelöscht
+    const weg = darf ? el("button", { className: "tonne", type: "button", "aria-label": `${name}, ${zeiten[0]} löschen`, onclick: () => { this._loeschen = u.schedule_id; this._zeigen(); } }, el("ha-icon", { icon: "mdi:delete-outline" })) : null;
+    const zeile = el("div", { className: "zeile" + (u.enabled ? "" : " pause") }, el("div", { className: "auf" + (zeiten[0].length > 5 ? " viele" : "") }, el("strong", {}, ...zeiten.map((z) => el("span", { textContent: z }))),
+      el("div", {}, el("div", { className: "geraet", textContent: name }), ...texte.map((x) => el("div", { textContent: x })), ...sonnenZeilen,
+        fehlt.length ? el("div", { className: "klein fehlt", textContent: "Gerät gibt es nicht mehr" }) : null,
+        tot ? el("div", { className: "klein fehlt", textContent: "Schaltet erst nach einem Neustart von Home Assistant wieder" }) : null,
+        el("div", { className: "klein", textContent: tageText(u.weekdays) + (u.enabled ? "" : " · pausiert") }))), an, weg);
+    if (!darf || this._loeschen !== u.schedule_id) return zeile;
+    const ja = el("button", { className: "knopf sicher", type: "button", textContent: "Wirklich löschen", onclick: () => { ja.disabled = true; this._entfernen(u); } });
+    return el("div", {}, zeile, el("div", { className: "reihe frage" }, el("button", { className: "knopf", type: "button", textContent: "Abbrechen", onclick: () => { this._loeschen = null; this._zeigen(); } }), ja));
+  }
+  _melden(text) { this._meldung = text; this._zeigen(); }
+  async _entfernen(u) {
+    const s = this._speicher;
+    try {
+      await s.laden();                                             // inzwischen anderswo gelöscht oder geändert? Der Scheduler meldet das nicht
+      if (s.fehler) throw new Error(s.fehler);
+      const jetzt = s.liste.find((x) => x.schedule_id === u.schedule_id);
+      if (jetzt && inhalt(jetzt) !== inhalt(u)) throw new Error("Diese Zeitschaltuhr wurde inzwischen an anderer Stelle geändert. Bitte noch einmal ansehen.");
+      if (jetzt) await this._hass.callApi("POST", "scheduler/remove", { schedule_id: u.schedule_id });
+      this._meldung = "";
+    } catch (e) { this._meldung = "Nicht gelöscht: " + fehlerText(e); }
+    this._loeschen = null;
+    await s.laden(); s.spaeter(); this._zeigen();
+  }
+}
+
 if (!customElements.get("zeitschalt-kachel")) {
+  customElements.define("zeitschalt-uebersicht", ZeitschaltUebersicht);
   customElements.define("zeitschalt-kachel", ZeitschaltKachel);
   window.customCards = window.customCards || [];
-  window.customCards.push({ type: "zeitschalt-kachel", name: "Zeitschalt-Kachel", description: "Schalten, dimmen, Rollläden fahren, Szenen starten und Zeitschaltuhren direkt am Gerät" });
+  window.customCards.push({ type: "zeitschalt-kachel", name: "Zeitschalt-Kachel", description: "Schalten, dimmen, Rollläden fahren, Szenen starten und Zeitschaltuhren direkt am Gerät" },
+    { type: "zeitschalt-uebersicht", name: "Zeitschaltuhren-Übersicht", description: "Alle Zeitschaltuhren, auch solche ohne Kachel" });
   console.info(`Zeitschalt-Kachel ${VERSION}`);
 }
