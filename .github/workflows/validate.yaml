@@ -1,4 +1,4 @@
-# Nur von Hand starten (Actions → Validate). Erst sinnvoll, wenn das Projekt öffentlich ist.
+# Prüfung für HACS, nur von Hand starten (Actions → Validate).
 name: Validate
 
 on:
@@ -14,4 +14,3 @@ jobs:
         uses: "hacs/action@main"
         with:
           category: "plugin"
-          ignore: "issues"   # kein Support; für den HACS-Katalog müssen Issues eingeschaltet sein und diese Zeile weg
