@@ -1,4 +1,4 @@
-/* Zeitschalt-Kachel für Home Assistant (MIT-Lizenz, privates Projekt ohne Support und ohne Gewähr)
+/* Zeitschalt-Kachel für Home Assistant (MIT-Lizenz, Copyright (c) 2026 formagot, privates Projekt ohne Support und ohne Gewähr)
  * Kurz tippen = schalten, lange drücken = Pop-up mit Ein/Aus, Helligkeit und den Zeitschaltuhren dieses Geräts.
  * Rollläden, Raffstores, Markisen: ▲ ■ ▼ auf der Kachel, Tippen = Pop-up mit Höhe, Lamellen und Zeitschaltuhren.
  * Szenenknopf (script.…): Tippen startet, lange drücken = Pop-up mit Zeitschaltuhren dieser Szene.
@@ -12,13 +12,13 @@
  * entity: light.…  | switch.… | input_boolean.… | script.… | cover.…  (Position 100 = offen; Markisen siehe art)
  * name: …          optional
  * icon: mdi:…      optional
- * status: [ … ]    optional: Zustand aus diesen Geräten lesen (KNX-Gruppen ohne Statusadresse); geschaltet wird entity
+ * status: [ … ]    optional: Zustand aus diesen Geräten lesen (Gruppe, die selbst keinen Zustand meldet); geschaltet wird entity
  *                  bei cover ab zwei Geräten gemischt „1 von 5 offen“; fehlt eines davon: „Zustand unbekannt“
  * zustand: false   optional, nur cover: keinen Zustand anzeigen (Gruppe aus Raffstores und Markisen)
- * position: false  optional, nur cover: keine Regler und keine Uhr „Position“ (KNX-Gruppen ohne Positionsadresse)
+ * position: false  optional, nur cover: kein Höhenregler und keine Uhr „Position“ (Gruppe, die keine Höhe annimmt)
  * art: sperre      optional: Texte „Melder gesperrt/aktiv“
  * art: markise     optional: Markise, die bei Position 100 und „Öffnen“ EINGEFAHREN ist. Fährt sie dabei aus, diese Option weglassen
- * kompakt: true    optional, Licht/Schalter: halbe Breite, nächste Schaltzeit neben dem Zustand
+ * kompakt: true    optional, Licht/Schalter: kleinere Darstellung, nächste Schaltzeit neben dem Zustand
  * daten: { … }     optional, nur script: Werte für das Skript; zu diesem Knopf gehören nur Uhren mit genau diesen Werten
  * titel: …         optional: Überschrift im Pop-up (Knopf „Ambiente“, Pop-up „Küche – Ambiente“)
  * frage: …         optional, nur script: Tippen öffnet das Pop-up mit dieser Frage, erst „Jetzt starten“ startet
@@ -26,7 +26,7 @@
  * bewegung: binary_sensor.…  optional: Bewegungsanzeige einer Melder-Sperre
  * erfassung: false optional: Die Sperre schaltet die ganze Bewegungserkennung ab → bei Sperre „Bewegung nicht erfasst“ anzeigen
  */
-const VERSION = "1.7.0";
+const VERSION = "1.7.1";
 const TAGE = [["mon", "Mo"], ["tue", "Di"], ["wed", "Mi"], ["thu", "Do"], ["fri", "Fr"], ["sat", "Sa"], ["sun", "So"]];
 const ALLE = TAGE.map((t) => t[0]), WERKTAGE = ALLE.slice(0, 5), WOCHENENDE = ALLE.slice(5);
 const BEREICHE = ["light", "switch", "input_boolean", "cover", "script"];
@@ -41,7 +41,7 @@ const TEXTE = {
 const zuProzent = (b) => Math.max(1, Math.round(b / 2.55));
 const zuHelligkeit = (p) => Math.max(1, Math.round(p * 2.55));       // wie die Scheduler-Karte (0–255)
 const gleicheDaten = (a, b) => { const t = (d) => JSON.stringify(Object.entries(d || {}).sort((x, y) => (x[0] < y[0] ? -1 : 1))); return t(a) === t(b); };
-const gehoertZu = (a, id, daten) => (id.startsWith("script.") ? (a.service === id && gleicheDaten(a.service_data, daten)) || (!daten && [].concat(a.entity_id || []).includes(id)) : [].concat(a.entity_id || []).includes(id));
+const gehoertZu = (a, id, daten) => (id.startsWith("script.") ? (a.service === id && gleicheDaten(a.service_data, daten)) || ([].concat(a.entity_id || []).includes(id) && (a.service === "script.turn_on" ? gleicheDaten((a.service_data || {}).variables, daten) : !daten)) : [].concat(a.entity_id || []).includes(id));
 const gleich = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
 
 function tageListe(w) {
@@ -90,7 +90,15 @@ function sonnenJahr(c) {
 }
 const ABSTAND_MIN = 2;                                             // der Scheduler wartet nach jeder Schaltzeit 1 Minute und übersieht, was in dieser Zeit liegt
 const klein1 = (t) => (t.startsWith("Melder") ? t : t[0].toLowerCase() + t.slice(1));
-const naechsteStunde = () => String((new Date().getHours() + 1) % 24).padStart(2, "0") + ":00";
+const naechsteStunde = (zone) => uhrText((Math.floor(ortsMinuten(new Date(), zone) / 60) + 1) % 24 * 60);
+const tagDort = (d, zone) => d.toLocaleDateString("de-DE", { timeZone: zone });            // Datum in der Zeitzone von Home Assistant
+// Zeigt eine Scheduler-Karte dieses Gerät? Ohne include zeigt sie alles; Muster mit * oder /…/ wie dort (nur * wird ersetzt); customize zählt wie include, exclude geht vor
+const passt = (muster, id) => {
+  const m = String(muster), regel = /^\/.+\/$/.test(m) ? m.slice(1, -1) : m.includes("*") ? `^${m.replace(/\*/g, ".*")}$` : null;
+  if (!regel) return m === id || m === id.split(".")[0];
+  try { return new RegExp(regel).test(id); } catch (e) { return false; }
+};
+const zeigtKarte = (k, id) => [...[].concat(k.include || ["*"]), ...Object.keys(k.customize || {})].some((m) => passt(m, id)) && ![].concat(k.exclude || []).some((m) => passt(m, id));
 const inhalt = (s) => JSON.stringify([s.weekdays, s.timeslots, s.start_date, s.end_date, s.repeat_type, s.name]);
 function tageText(w) {
   const l = tageListe(w);
@@ -297,6 +305,7 @@ class ZeitschaltKachel extends HTMLElement {
     return TEXTE[this._config.art] || TEXTE.normal;
   }
   _kann(bit) { return this._cover && !!this._st && !!(this._st.attributes.supported_features & bit); }
+  _kannUhr(bit) { return !this._cover || !this._st || this._kann(bit); }   // unbekanntes Gerät: nichts ausschließen
   get _hatHoehe() { return this._config.position !== false && this._kann(4); }
   get _hatLamellen() { return this._kann(128); }
   _hoeheText(p) { return this._markise ? `${100 - p} % ausgefahren` : p ? `${p} % offen` : "Geschlossen"; }
@@ -353,8 +362,8 @@ class ZeitschaltKachel extends HTMLElement {
     if (!s) return null;
     if (z.an && this._config.erfassung === false) return { an: false, kurz: "Bewegung nicht erfasst", lang: "Bewegung wird nicht erfasst", seit: "" };
     if (s.state !== "on" && s.state !== "off") return { an: false, kurz: "Bewegung unbekannt", lang: "Bewegung unbekannt", seit: "" };
-    const an = s.state === "on", d = new Date(s.last_changed), heute = d.toDateString() === new Date().toDateString();
-    const seit = isNaN(d) ? "" : "seit " + d.toLocaleString("de-DE", { ...(heute ? {} : { day: "2-digit", month: "2-digit" }), hour: "2-digit", minute: "2-digit" });
+    const an = s.state === "on", d = new Date(s.last_changed), zone = (this._hass.config || {}).time_zone, heute = !isNaN(d) && tagDort(d, zone) === tagDort(new Date(), zone);
+    const seit = isNaN(d) ? "" : "seit " + d.toLocaleString("de-DE", { ...(heute ? {} : { day: "2-digit", month: "2-digit" }), hour: "2-digit", minute: "2-digit", timeZone: zone });
     return { an, kurz: an ? "Bewegung" : "Keine Bewegung", lang: an ? "Bewegung erkannt" : "Keine Bewegung", seit };
   }
 
@@ -397,6 +406,11 @@ class ZeitschaltKachel extends HTMLElement {
     return phasen.map((p, i) => [sonne(p.start), phasen.length > 1 ? (i ? "Ende: " : "Beginn: ") : ""]).filter(([s]) => s)
       .map(([s, wo]) => el("div", { className: "klein sonne" }, el("ha-icon", { icon: SONNE[s.art].icon }), wo + SONNE[s.art].wort + versatzText(s.versatz)));
   }
+  // Nach dem Ändern der Entitäts-ID heißt die Aktion eines Skripts weiter wie vorher: dann über script.turn_on starten
+  _skriptAktion() {
+    const id = this._config.entity, daten = { ...(this._config.daten || {}) }, da = (this._hass.services || {}).script;
+    return !da || da[id.slice(7)] ? { service: id, service_data: daten } : { service: "script.turn_on", entity_id: id, service_data: Object.keys(daten).length ? { variables: daten } : {} };
+  }
   _phasen(s) {                                                    // [{ i, start, a, b }] für Beginn und Ende (b = Lamellen); null = enthält mehr, als das Formular verlustfrei ändern kann
     if (s.start_date || s.end_date || s.repeat_type !== "repeat") return null;
     if ((s.weekdays || []).some((w) => w === "workday" || w === "weekend")) return null;
@@ -419,7 +433,8 @@ class ZeitschaltKachel extends HTMLElement {
   }
   _bekannteAktion(a) {
     const id = this._config.entity, daten = a.service_data || {}, k = Object.keys(daten);
-    if (this._szene) return !a.entity_id && a.service === id && gleicheDaten(daten, this._config.daten);
+    if (this._szene) return a.service === "script.turn_on" ? a.entity_id === id && k.every((x) => x === "variables") && gleicheDaten(daten.variables, this._config.daten)
+      : !a.entity_id && a.service === id && gleicheDaten(daten, this._config.daten);
     const [art, dienst] = a.service.split(".");
     if (a.entity_id !== id || art !== id.split(".")[0]) return false;
     if (this._cover) return dienst === "open_cover" || dienst === "close_cover" ? k.length === 0
@@ -444,10 +459,10 @@ class ZeitschaltKachel extends HTMLElement {
     const l = uhren.filter((s) => s.enabled).flatMap((s) => (this._phasen(s) || [{ i: (s.next_entries || [])[0] }]).map((p) => (s.timestamps || [])[p.i]))   // ohne die Lamellen-Zeit
       .map((t) => new Date(t)).filter((d) => d > new Date()).sort((a, b) => a - b);
     if (!l.length) return "";
-    const d = l[0], morgen = new Date(); morgen.setDate(morgen.getDate() + 1);
-    const zeit = d.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
-    if (d.toDateString() === new Date().toDateString()) return zeit;
-    return (!kurz && d.toDateString() === morgen.toDateString() ? "morgen " : d.toLocaleDateString("de-DE", { weekday: "short" }) + " ") + zeit;
+    const d = l[0], morgen = new Date(), zone = (this._hass.config || {}).time_zone; morgen.setDate(morgen.getDate() + 1);
+    const zeit = d.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit", timeZone: zone });
+    if (tagDort(d, zone) === tagDort(new Date(), zone)) return zeit;
+    return (!kurz && tagDort(d, zone) === tagDort(morgen, zone) ? "morgen " : d.toLocaleDateString("de-DE", { weekday: "short", timeZone: zone }) + " ") + zeit;
   }
 
   /* ---------- Aufbau ---------- */
@@ -562,7 +577,8 @@ class ZeitschaltKachel extends HTMLElement {
     if (Date.now() < this._startSperre) return;                    // Doppeltipp startet nur einmal (Lamellen-Befehl während der Fahrt bricht sie ab)
     this._startSperre = Date.now() + 1500;
     try {
-      await this._hass.callService("script", this._config.entity.slice(7), { ...(this._config.daten || {}) });
+      const a = this._skriptAktion();
+      await this._hass.callService("script", a.service.slice(7), { ...a.service_data, ...(a.entity_id ? { entity_id: a.entity_id } : {}) });
       this._gestartetBis = Date.now() + 2000; setTimeout(() => this._aktualisieren(), 2050);
       if (this._dialog.open && !this._form) this._schliessen();
       this._aktualisieren();
@@ -631,7 +647,8 @@ class ZeitschaltKachel extends HTMLElement {
       : [el("div", { className: "reihe kopfreihe" }, ...(k.fahren || [k.an, k.aus])), k.regler, k.lamellen, k.farbe];
     this._innen.replaceChildren(...this._kopf(this._titel), ...bedienung.filter(Boolean), k.zustand, k.bewegung,
       el("h3", { textContent: "Zeitschaltuhren" }), this._zeilenEl,
-      el("button", { className: "knopf haupt", type: "button", textContent: "+ Neue Zeitschaltuhr", onclick: () => this._formZeigen(null) }));
+      this._kannUhr(3) || this._hatHoehe ? el("button", { className: "knopf haupt", type: "button", textContent: "+ Neue Zeitschaltuhr", onclick: () => this._formZeigen(null) })
+        : el("div", { className: "leer klein", textContent: "Für dieses Gerät ist keine Zeitschaltuhr möglich, weil dafür weder Auf und Zu noch eine Position zur Verfügung steht." }));
     this._innen.scrollTop = 0;
     this._aktualisieren();
   }
@@ -741,7 +758,7 @@ class ZeitschaltKachel extends HTMLElement {
     if (!schaltzeiten) return this._melden("Diese Zeitschaltuhr lässt sich gerade nicht ändern, weil das Gerät nicht alle Angaben meldet.");   // z. B. Gerät inzwischen ausgefallen
     const [p1, p2] = schaltzeiten;
     const f = this._form = { id: u && u.schedule_id, tage: u ? tageListe(u.weekdays) : [...ALLE] };
-    const zeit = this._zeitwahl(p1 ? p1.start : naechsteStunde(), "Uhrzeit", () => zeigen());
+    const zeit = this._zeitwahl(p1 ? p1.start : naechsteStunde((this._hass.config || {}).time_zone), "Uhrzeit", () => zeigen());
     const beginn = this._wahl(p1, "an", () => zeigen());
     // Zeitbereich: zugeklappt = eine Schaltzeit wie immer, aufgeklappt = zweite Schaltzeit mit eigener Aktion
     let offen = !!p2, bis = null, danach = null, bisSelbst = !!p2, danachSelbst = !!p2;
@@ -770,7 +787,8 @@ class ZeitschaltKachel extends HTMLElement {
       if (!bisSelbst && von) bis.setzen(!s ? uhrText((minuten(von) + 60) % 1440) : s.art === "sunset" && s.versatz <= 60 ? "23:00" : sonnenZeit(s.art, Math.min(VERSATZ_MAX, s.versatz + 60)));
       if (!danachSelbst) danach.setzen(beginn.aktion() === "aus" || (this._markise && beginn.aktion() === "prozent") ? "an" : "aus");   // Vorgabe: das Gegenteil; Markise fährt wieder ein
       const ende = bis.wert(), text = von && ende ? `${zeitSatz(von)} ${klein1(this._phaseText(beginn.phase()))}, ${zeitSatz(ende)}${this._lage(von, ende).nacht ? " am nächsten Tag" : ""} ${klein1(this._phaseText(danach.phase()))}.` : "";
-      satz.textContent = text && text[0].toUpperCase() + text.slice(1);
+      const gleichesTun = text && JSON.stringify(beginn.phase()) === JSON.stringify(danach.phase()) ? " Beginn und Ende tun dasselbe." : "";
+      satz.textContent = text && text[0].toUpperCase() + text.slice(1) + gleichesTun;
     };
     bereichBauen();
     const speichern = el("button", { className: "knopf haupt", type: "button", style: "margin-top:24px", textContent: "Speichern" });
@@ -797,7 +815,7 @@ class ZeitschaltKachel extends HTMLElement {
       if (!von) return this._melden("Bitte eine Uhrzeit wählen.");
       if (!f.tage.length) return this._melden("Bitte mindestens einen Wochentag wählen.");
       if (offen && !ende) return this._melden("Bitte bei „Bis“ eine Uhrzeit wählen.");
-      const phasen = this._szene ? [{ z: von, a: { service: this._config.entity, service_data: { ...(this._config.daten || {}) } } }]
+      const phasen = this._szene ? [{ z: von, a: this._skriptAktion() }]
         : [{ z: von, ...beginn.phase() }, ...(offen ? [{ z: ende, ...danach.phase() }] : [])];
       const timeslots = [];
       phasen.forEach((p) => { const s = p.b && sonne(p.z); if (s) p.z = sonnenZeit(s.art, sicher(s.echt, true)); });
@@ -890,9 +908,11 @@ class ZeitschaltKachel extends HTMLElement {
     if (lamellen) lamellen.setzen(b ? b.service_data.tilt_position : 50);
     if (this._cover) { const p = sagt("set_cover_position") ? a.service_data.position : 50; regler.setzen(this._markise ? 100 - p : p); }
     else regler.setzen(hell ? zuProzent(hell) : 50);
-    const knoepfe = [["an", t === TEXTE.normal ? t.knopfAn : t.tuAn], ["aus", t === TEXTE.normal ? t.knopfAus : t.tuAus], ...(this._dimmbar ? [["prozent", "Prozent"]] : this._hatHoehe ? [["prozent", "Position"]] : [])]
+    const geht = { an: this._kannUhr(1) || aktion === "an" && !!a, aus: this._kannUhr(2) || aktion === "aus" && !!a };   // eine vorhandene Uhr behält ihre Aktion
+    const knoepfe = [...[["an", t === TEXTE.normal ? t.knopfAn : t.tuAn], ["aus", t === TEXTE.normal ? t.knopfAus : t.tuAus]].filter(([w]) => geht[w]), ...(this._dimmbar ? [["prozent", "Prozent"]] : this._hatHoehe ? [["prozent", "Position"]] : [])]
       .map(([wert, text]) => { const k = el("button", { className: "knopf", type: "button", textContent: text, onclick: () => { setzen(wert); geaendert(); } }); k.wert = wert; return k; });
     const setzen = (wert) => {
+      if (!knoepfe.some((k) => k.wert === wert)) wert = knoepfe[0].wert;
       aktion = wert;
       knoepfe.forEach((k) => { k.classList.toggle("gewaehlt", k.wert === wert); k.setAttribute("aria-pressed", k.wert === wert); });
       regler.hidden = wert !== "prozent";
@@ -913,7 +933,7 @@ class ZeitschaltKachel extends HTMLElement {
 
 /* ---------- Übersicht: alle Zeitschaltuhren, auch solche, deren Kachel gelöscht wurde ----------
  * type: custom:zeitschalt-uebersicht
- * ohne_dashboards: [ … ]   optional: Adressen von Dashboards, deren Kacheln nicht zählen (z. B. ein Test-Dashboard)
+ * ohne_dashboards: [ … ]   optional: Adressen von Dashboards, deren Karten nicht zählen (z. B. ein Test-Dashboard); das Standard-Dashboard heißt lovelace
  */
 class ZeitschaltUebersicht extends HTMLElement {
   constructor() { super(); this.attachShadow({ mode: "open" }); this._neu = () => { if (this._karten && this._karten.fehler) this._suchen(); this._zeigen(); }; }
@@ -947,8 +967,8 @@ class ZeitschaltUebersicht extends HTMLElement {
     const lauf = this._lauf = (this._lauf || 0) + 1, senden = (m) => this._hass.connection.sendMessagePromise(m);
     const k = { kacheln: [], andere: [], unlesbar: [], fehler: null };
     try {
-      const ohne = this._config.ohne_dashboards || [], alle = [{ url_path: null, title: "Standard" }, ...await senden({ type: "lovelace/dashboards/list" })];
-      await Promise.all(alle.filter((d) => !ohne.includes(d.url_path)).map(async (d) => {
+      const ohne = [].concat(this._config.ohne_dashboards || []), alle = [{ url_path: null, title: "Standard" }, ...await senden({ type: "lovelace/dashboards/list" })];
+      await Promise.all(alle.filter((d) => !ohne.includes(d.url_path || "lovelace")).map(async (d) => {
         try { this._sammeln(await senden({ type: "lovelace/config", url_path: d.url_path, force: false }), k); }
         catch (e) { if (!e || typeof e.code !== "string") throw e;       // Verbindung weg: nichts behaupten, später neu suchen
           if (e.code !== "config_not_found") k.unlesbar.push(d.title || d.url_path); }                  // nicht gefunden = automatisch erzeugtes Dashboard ohne eigene Karten
@@ -960,14 +980,14 @@ class ZeitschaltUebersicht extends HTMLElement {
   _sammeln(o, k) {
     if (!o || typeof o !== "object") return;
     if (o.type === "custom:zeitschalt-kachel" && o.entity) k.kacheln.push(o);
-    if (o.type === "custom:scheduler-card") k.andere.push(...[].concat(o.include || []));
+    if (o.type === "custom:scheduler-card") k.andere.push(o);
     Object.values(o).forEach((v) => this._sammeln(v, k));
   }
   _einordnen(u) {
     const aktionen = u.timeslots.flatMap((t) => t.actions), ziele = [...new Set(aktionen.flatMap((a) => (a.entity_id ? [].concat(a.entity_id) : [a.service])))];
     const kachel = this._karten.kacheln.find((k) => aktionen.some((a) => gehoertZu(a, k.entity, k.daten)));
-    const fehlt = ziele.filter((z) => (aktionen.some((a) => [].concat(a.entity_id || []).includes(z)) || z.startsWith("script.")) && !this._hass.states[z]);
-    const andere = ziele.some((z) => this._karten.andere.some((x) => x === z || x === z.split(".")[0]));
+    const fehlt = ziele.filter((z) => (aktionen.some((a) => [].concat(a.entity_id || []).includes(z)) || (z.startsWith("script.") && !((this._hass.services || {}).script || {})[z.slice(7)])) && !this._hass.states[z]);
+    const andere = ziele.some((z) => this._karten.andere.some((k) => zeigtKarte(k, z)));
     return { u, ziele, kachel, fehlt, gruppe: this._karten.fehler ? "offen" : kachel ? "mit" : andere ? "andere" : "ohne" };
   }
   _angaben({ u, ziele, kachel, gruppe }) {                         // Name, Uhrzeiten und Aktion einer Uhr, möglichst mit den Worten der Kachel
@@ -976,7 +996,7 @@ class ZeitschaltUebersicht extends HTMLElement {
     let phasen = null, texte;
     if (gruppe !== "andere" && ziele.length === 1 && BEREICHE.includes(id.split(".")[0])) {
       h._gebaut = true; h._aktualisieren = () => {};               // nur zum Rechnen, wird nie angezeigt
-      h._config = kachel || { entity: id, ...(a.service === id ? { daten: a.service_data } : {}) };
+      h._config = kachel || { entity: id, ...(a.service === id ? { daten: a.service_data } : a.service === "script.turn_on" ? { daten: (a.service_data || {}).variables } : {}) };
       h._cover = id.startsWith("cover."); h._szene = id.startsWith("script.");
       phasen = h._phasen(u);
     }
@@ -984,10 +1004,10 @@ class ZeitschaltUebersicht extends HTMLElement {
     let zeiten = (phasen ? phasen.map((p) => p.start) : u.timeslots.map((t) => t.start)).map(zeit);
     if (phasen) {
       texte = h._aktionTexte(u);
-      const werte = h._szene && !kachel ? Object.values(a.service_data || {}).filter((v) => typeof v !== "object") : [];
+      const werte = h._szene && !kachel ? Object.values(h._config.daten || {}).filter((v) => typeof v !== "object") : [];
       if (werte.length) texte.push(werte.join(", "));               // ohne Kachel fehlt deren Name: „haus, aus“ zeigt, welcher Knopf es war
     } else {
-      const wort = { brightness: (v) => `auf ${zuProzent(v)} %`, position: (v) => `Position ${v} %`, tilt_position: (v) => `Lamellen ${v} %`, temperature: (v) => `${v} °C` };
+      const wort = { brightness: (v) => `auf ${zuProzent(v)} %`, position: (v) => `Position ${v} %`, tilt_position: (v) => `Lamellen ${v} %`, temperature: (v) => `${v} ${((this._hass.config || {}).unit_system || {}).temperature || "°C"}` };
       const tun = ({ actions }) => actions.length > 1 ? `${eins(actions[0])} + ${actions.length - 1} weitere` : eins(actions[0]);
       const eins = (x) => { const w = Object.entries(x.service_data || {}), d = x.service.split(".")[1]; return w.length ? w.map(([n, v]) => (typeof v === "object" ? "…" : wort[n] ? wort[n](v) : v)).join(", ") : { turn_on: "Einschalten", turn_off: "Ausschalten", open_cover: "Öffnen", close_cover: "Schließen" }[d] || (x.service.startsWith("script.") ? "Starten" : d); };
       texte = zeiten.length === 1 ? [tun(u.timeslots[0])] : u.timeslots.map((t, i) => `${zeiten[i]}: ${tun(t)}`);
@@ -1027,7 +1047,7 @@ class ZeitschaltUebersicht extends HTMLElement {
       an.disabled = false; if (this._speicher) this._speicher.spaeter();
     });
     const tot = !this._hass.states[u.entity_id]; an.disabled = tot;
-    const darf = gruppe === "ohne" || gruppe === "mit";             // andere Zeitpläne (Lüftung, Garten …) werden in ihrer Scheduler-Karte gelöscht
+    const darf = gruppe === "ohne" || gruppe === "mit";             // andere Zeitpläne werden in ihrer Scheduler-Karte gelöscht
     const weg = darf ? el("button", { className: "tonne", type: "button", "aria-label": `${name}, ${zeiten[0]} löschen`, onclick: () => { this._loeschen = u.schedule_id; this._zeigen(); } }, el("ha-icon", { icon: "mdi:delete-outline" })) : null;
     const zeile = el("div", { className: "zeile" + (u.enabled ? "" : " pause") }, el("div", { className: "auf" + (zeiten[0].length > 5 ? " viele" : "") }, el("strong", {}, ...zeiten.map((z) => el("span", { textContent: z }))),
       el("div", {}, el("div", { className: "geraet", textContent: name }), ...texte.map((x) => el("div", { textContent: x })), ...sonnenZeilen,
