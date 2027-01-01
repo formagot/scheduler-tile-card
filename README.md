@@ -1,12 +1,11 @@
 # Zeitschalt-Kachel für Home Assistant
 
+**Deutsch** | [English](README.en.md)
+
 Eine Dashboard-Kachel, bei der die Zeitschaltuhren direkt am Gerät hängen: kurz tippen schaltet, lange drücken öffnet ein Pop-up mit
 Bedienung und den Zeitschaltuhren nur dieses Geräts. Bei Rollläden und bei Szenenknöpfen mit Rückfrage öffnet schon kurzes Tippen das Pop-up.
 
-> **Privates Projekt, ohne Support und ohne Gewähr.** Die Oberfläche gibt es nur auf Deutsch.
->
-> *English: a dashboard card that keeps the timers right at the device. It is a frontend for the
-> [Scheduler component](https://github.com/nielsfaber/scheduler-component). German user interface only. Private project, no support.*
+> **Privates Projekt, ohne Support und ohne Gewähr.** Die Oberfläche gibt es auf Deutsch und Englisch.
 
 | Kacheln | Pop-up | Zeitbereich | Übersicht |
 |---|---|---|---|
@@ -99,7 +98,7 @@ frage: Gute-Nacht-Szene jetzt starten?
 | `erfassung: false` | Die Sperre schaltet die Bewegungserkennung ganz ab: bei Sperre „Bewegung nicht erfasst“ |
 | `daten` | Werte für das Skript eines Szenenknopfs. Zum Knopf gehören nur Zeitschaltuhren mit genau diesen Werten, siehe unten |
 | `frage` | Szenenknopf: erst nach dieser Rückfrage starten |
-| `hinweis` | Hinweistext beim Anlegen einer Zeitschaltuhr |
+| `hinweis` | Hinweistext beim Anlegen und Ändern einer Zeitschaltuhr |
 
 ## Achtung bei Markisen
 
@@ -133,6 +132,8 @@ Die Kachel prüft weder Wind noch Regen. Der Schutz muss von der Markisensteueru
 - Entitäts-ID geändert? Bei Geräten zieht der Scheduler seine Uhren selbst nach, nur `entity` in der Kachel anpassen. Bei Skripten läuft die alte Uhr
   unverändert weiter, gehört aber nicht mehr zum Knopf: erst in der Übersicht löschen, dann neu anlegen, sonst startet das Skript doppelt.
 - Jeder angemeldete Benutzer von Home Assistant kann Zeitschaltuhren anlegen, ändern und löschen, auch ohne Administratorrechte.
+- Die Sprache richtet sich nach dem Benutzerprofil in Home Assistant: Deutsch, bei allen anderen Sprachen Englisch. Die meisten Optionen heißen immer deutsch.
+  Uhrzeiten stehen immer im 24-Stunden-Format, nur das Eingabefeld richtet sich nach dem Browser.
 - War Home Assistant zur Schaltzeit aus, wird die Schaltung nicht nachgeholt.
 - Zeitpläne, die mehr enthalten (Bedingungen, Endzeit, Datumsgrenzen, „Werktag/Wochenende“, einmalige Ausführung, mehrere
   Aktionen oder mehr als zwei Schaltzeiten), werden angezeigt, lassen sich aber nur in der
@@ -150,6 +151,7 @@ Die Kachel prüft weder Wind noch Regen. Der Schutz muss von der Markisensteueru
 
 ## Änderungen
 
+- **1.8.0:** Oberfläche und Anleitung auch auf Englisch
 - **1.7.1:** Übersicht beachtet Platzhalter und Ausnahmen der Scheduler-Karte; Szenenknopf geht auch bei geänderter Entitäts-ID des Skripts;
   Rollladen bietet in der Zeitschaltuhr nur an, was er kann; Zeiten immer in der Zeitzone von Home Assistant; Fahrenheit
 - **1.7.0:** Übersicht aller Zeitschaltuhren, Namen im Scheduler
